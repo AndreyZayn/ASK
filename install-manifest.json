@@ -19,6 +19,7 @@
     "scripts/asklib/__init__.py",
     "scripts/asklib/backup.py",
     "scripts/asklib/gitops.py",
+    "scripts/asklib/knowledge_tools.py",
     "scripts/asklib/mcp_protocol.py",
     "scripts/asklib/onboarding.py",
     "scripts/asklib/path_schema.py",

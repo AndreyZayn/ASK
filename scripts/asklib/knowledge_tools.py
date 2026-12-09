@@ -1,0 +1,207 @@
+"""Read tools for the ASK MCP server: bootstrap, search and read notes.
+
+Every path is checked against the workspace's read access before a file is opened.
+"""
+import hashlib
+import importlib
+import os
+import re
+from datetime import date
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from . import v1
+from .mcp_protocol import Tool, ToolError
+
+SERVER_INSTRUCTIONS = (
+    "This server gives you the ASK knowledge base: the owner's shared, validated notes.\n"
+    "1. Call ask_bootstrap first. It returns today's date and the bootstrap notes; follow agents.md.\n"
+    "2. Use ask_search to find notes and ask_read to open one. Read a note before you change it.\n"
+    "3. Each read returns a sha. Pass it back as base_sha when you update or delete that note.\n"
+    "4. When you add or change a note through ask_write, include the matching INDEX update in the "
+    "same ask_write call so the knowledge base stays valid.\n"
+)
+
+MAX_LIMIT = 50
+SNIPPET_LENGTH = 160
+BODY_HIT_CAP = 10
+
+
+def content_sha(data: bytes) -> str:
+    """Git blob SHA-1, identical to `git hash-object`."""
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+class Workspace:
+    def __init__(self, config: Any, actor: str, can_write: bool, api: Any = None):
+        self.api = api if api is not None else importlib.import_module("ask")
+        self.cp, self.ctx = v1._context(self.api, config)
+        self.ws = self.cp.parent
+        self.actor = actor
+        self.can_write = can_write
+
+
+def _covers(roots: List[str], rel: str) -> bool:
+    return any(root == "." or rel == root or rel.startswith(root + "/") for root in roots)
+
+
+def _note_rel(w: Workspace, path: Any) -> str:
+    """Validate a vault-relative note path for reading and return it in POSIX form."""
+    if not isinstance(path, str) or not path or "\0" in path:
+        raise ToolError("path must be a non-empty relative path")
+    try:
+        rel = w.api.safe_rel(path, "path").as_posix()
+    except w.api.AskError as exc:
+        raise ToolError(str(exc))
+    parts = rel.split("/")
+    if not rel.endswith(".md") or any(part.startswith(".") for part in parts):
+        raise ToolError("path must be a visible .md note: " + path)
+    if not _covers(w.ctx["access"]["read"], rel):
+        raise ToolError("path is outside the readable area: " + path)
+    return rel
+
+
+def read(w: Workspace, path: str) -> Dict[str, str]:
+    rel = _note_rel(w, path)
+    target = w.ctx["vault"] / rel
+    try:
+        w.api.check_inside_symlinks(w.ctx["vault"], target)
+    except w.api.AskError as exc:
+        raise ToolError(str(exc))
+    if not target.is_file():
+        raise ToolError("note not found: " + rel)
+    data = target.read_bytes()
+    try:
+        content = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ToolError("note is not valid UTF-8: " + rel)
+    return {"path": rel, "content": content, "sha": content_sha(data)}
+
+
+def bootstrap(w: Workspace) -> Dict[str, Any]:
+    return {
+        "today": date.today().isoformat(),
+        "files": [read(w, rel) for rel in w.ctx["bootstrap_files"]],
+    }
+
+
+def _scalar(meta: dict, key: str) -> str:
+    value = meta.get(key)
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _title_and_description(w: Workspace, rel: str, text: str):
+    try:
+        meta, body = w.api.parse_frontmatter(text)
+    except (ValueError, UnicodeError):
+        meta, body = {}, text
+    title = _scalar(meta, "title")
+    if not title:
+        heading = re.search(r"^# +(.+?)s*$", body, re.MULTILINE)
+        title = heading.group(1) if heading else Path(rel).stem
+    return title, _scalar(meta, "description"), body
+
+
+def _snippet(text: str, term: "re.Pattern[str]") -> Optional[str]:
+    flat = " ".join(text.split())
+    hit = term.search(flat)
+    if hit is None:
+        return None
+    start = max(0, min(hit.start() - SNIPPET_LENGTH // 3, len(flat) - SNIPPET_LENGTH))
+    return flat[start:start + SNIPPET_LENGTH].strip()
+
+
+def _iter_note_paths(vault: Path):
+    for root, dirs, files in os.walk(str(vault), followlinks=False):
+        base = Path(root)
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not (base / d).is_symlink())
+        for name in sorted(files):
+            full = base / name
+            if name.startswith(".") or not name.endswith(".md") or full.is_symlink():
+                continue
+            yield full.relative_to(vault).as_posix(), full
+
+
+def search(w: Workspace, query: str, limit: int = 20, path_prefix: Optional[str] = None) -> Dict[str, Any]:
+    if not isinstance(query, str) or not query.split():
+        raise ToolError("query must contain at least one search term")
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_LIMIT:
+        raise ToolError("limit must be an integer from 1 to %d" % MAX_LIMIT)
+    prefix = None
+    if path_prefix is not None:
+        if not isinstance(path_prefix, str):
+            raise ToolError("path_prefix must be a string")
+        try:
+            prefix = w.api.safe_rel(path_prefix, "path_prefix").as_posix()
+        except w.api.AskError as exc:
+            raise ToolError(str(exc))
+    terms = [re.compile(re.escape(t), re.IGNORECASE) for t in query.split()]
+    read_roots = w.ctx["access"]["read"]
+    results = []
+    for rel, full in _iter_note_paths(w.ctx["vault"]):
+        if not _covers(read_roots, rel) or (prefix is not None and not _covers([prefix], rel)):
+            continue
+        try:
+            text = full.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            continue
+        title, description, body = _title_and_description(w, rel, text)
+        score = 0
+        for term in terms:
+            in_title, in_description = term.search(title), term.search(description)
+            in_path, body_hits = term.search(rel), len(term.findall(body))
+            if not (in_title or in_description or in_path or body_hits):
+                break
+            score += 5 * bool(in_title) + 3 * bool(in_description) + 2 * bool(in_path)
+            score += min(body_hits, BODY_HIT_CAP)
+        else:
+            snippet = ""
+            for source in (body, description, title, rel):
+                snippet = _snippet(source, terms[0]) or ""
+                if snippet:
+                    break
+            results.append({"path": rel, "title": title, "description": description,
+                            "snippet": snippet, "score": score})
+    results.sort(key=lambda r: (-r["score"], r["path"]))
+    return {"results": results[:limit]}
+
+
+def build_tools(w: Workspace) -> List[Tool]:
+    def call_search(arguments: dict) -> dict:
+        return search(w, arguments.get("query"), arguments.get("limit", 20), arguments.get("path_prefix"))
+
+    return [
+        Tool(
+            "ask_bootstrap",
+            "Return today's date and the bootstrap notes (with their sha). Call this first.",
+            {"type": "object", "properties": {}, "additionalProperties": False},
+            lambda arguments: bootstrap(w),
+        ),
+        Tool(
+            "ask_search",
+            "Search note titles, descriptions, paths and bodies. All terms must match; "
+            "case-insensitive. Returns ranked results with a snippet.",
+            {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Space-separated terms, all required."},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "default": 20},
+                    "path_prefix": {"type": "string", "description": "Only notes under this folder."},
+                },
+                "required": ["query"],
+                "additionalProperties": False,
+            },
+            call_search,
+        ),
+        Tool(
+            "ask_read",
+            "Read one note by its vault-relative .md path. Returns content and sha.",
+            {
+                "type": "object",
+                "properties": {"path": {"type": "string", "description": "Vault-relative path to a .md note."}},
+                "required": ["path"],
+                "additionalProperties": False,
+            },
+            lambda arguments: read(w, arguments.get("path")),
+        ),
+    ]
