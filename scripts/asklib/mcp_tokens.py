@@ -121,11 +121,12 @@ def verify(ws, presented):
     Reads the store on every call so revocation applies without a restart, and
     compares against every entry so timing does not reveal which one matched.
     """
+    tokens = _load(_store_path(ws))
     if not isinstance(presented, str) or not presented:
         return None
     digest = _digest(presented)
     match = None
-    for t in _load(_store_path(ws)):
+    for t in tokens:
         if hmac.compare_digest(digest, t["sha256"]) and match is None:
             match = {"actor": t["actor"], "write": t["write"]}
     return match

@@ -185,6 +185,20 @@ class McpTokenStoreTests(unittest.TestCase):
                     self.write_entries(self.entry(**{field: bad}))
                     self.assert_store_error('token store')
 
+    def test_verify_checks_store_before_rejecting_empty_token(self):
+        self.write_entries(self.entry(write=1))
+        for presented in ('', None):
+            with self.subTest(presented=presented):
+                with self.assertRaisesRegex(ValueError, 'token store'):
+                    mcp_tokens.verify(self.ws, presented)
+
+    def test_verify_empty_token_is_none_on_missing_or_healthy_store(self):
+        for presented in ('', None):
+            self.assertIsNone(mcp_tokens.verify(self.ws, presented))
+        self.write_entries(self.entry())
+        for presented in ('', None):
+            self.assertIsNone(mcp_tokens.verify(self.ws, presented))
+
     def test_valid_store_with_good_entry_still_loads(self):
         self.write_entries(self.entry())
         self.assertEqual(mcp_tokens.list_tokens(self.ws),
