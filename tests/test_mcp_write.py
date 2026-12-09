@@ -407,24 +407,28 @@ class McpWriteTests(unittest.TestCase):
         self.assertEqual((self.vault / 'Projects/a.md').read_bytes(), original)
         self.assertFalse((self.vault / 'Projects/new.md').exists())
 
-    def test_restore_runs_even_when_head_lookup_fails(self):
+    def test_outside_commit_during_failed_validation_is_not_reported_as_committed(self):
         original = (self.vault / 'Projects/a.md').read_bytes()
-        broken = note('Alpha', 'Edited.').replace('kind: note\n', '')
-        real_head = gitops._head
-        calls = []
 
-        def flaky_head(ws):
-            calls.append(1)
-            if len(calls) > 1:
-                raise gitops.GitError('git timed out')
-            return real_head(ws)
+        def validator_with_outside_commit(api, cp, staged=True):
+            (self.ws / 'outside.txt').write_text('x')
+            git(self.ws, '-c', 'core.hooksPath=/dev/null', 'commit', '-q', '--allow-empty', '-m', 'Outside')
+            raise askapi.AskError('boom')
 
-        with mock.patch.object(gitops, '_head', side_effect=flaky_head):
-            with self.assertRaises(ToolError):
-                kt.write(self.w, [{'path': 'Projects/a.md', 'content': broken,
+        with mock.patch.object(kt.v1, '_assert_valid', validator_with_outside_commit):
+            with self.assertRaises(ToolError) as caught:
+                kt.write(self.w, [{'path': 'Projects/a.md', 'content': 'garbage\n',
                                    'base_sha': kt.content_sha(original)}], 'Edit')
+        self.assertIn('boom', caught.exception.message)
         self.assertEqual((self.vault / 'Projects/a.md').read_bytes(), original)
         self.assertEqual(self.staged(), '')
+
+    def test_interrupt_after_the_commit_keeps_the_committed_files(self):
+        with mock.patch.object(gitops, '_push', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                kt.write(self.w, self.add_solo(), 'Add solo')
+        self.assertTrue((self.vault / 'Projects/solo.md').exists())
+        self.assertEqual(self.status(), '')
 
 
 if __name__ == '__main__':

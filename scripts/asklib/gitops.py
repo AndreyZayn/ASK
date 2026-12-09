@@ -18,6 +18,15 @@ class GitError(Exception):
     pass
 
 
+class CommittedError(GitError):
+    """The local commit landed but the remote refused it; the commit must be kept."""
+
+    def __init__(self, commit, message):
+        super().__init__(message)
+        self.commit = commit
+        self.detail = message
+
+
 ASK_DIR = ".ask"
 LOCK_NAME = "gitops.lock"
 WRITERS_DIR = "writers"
@@ -845,16 +854,12 @@ def apply_and_checkpoint(workspace, changes, message, validator, actor):
             changed = {rel for rel, content, _ in plan if content != snapshots[rel][0]}
             return _checkpoint_locked(
                 ws, rels, message.strip() + "\n\nASK-Actor: " + actor.strip(), validator, changed)
+        except CommittedError as exc:
+            return {"committed": True, "commit": exc.commit, "pushed": False,
+                    "backup_pending": True, "reason": "remote-refused",
+                    "detail": exc.detail[:500]}
         except BaseException as exc:
-            try:
-                head = _head(ws)
-            except GitError:
-                head = head_before
-            if head != head_before:
-                if isinstance(exc, GitError):
-                    return {"committed": True, "commit": head, "pushed": False,
-                            "backup_pending": True, "reason": "remote-refused",
-                            "detail": str(exc)[:500]}
+            if getattr(exc, "ask_committed", False):
                 raise
             try:
                 failed = _restore(ws, rels, snapshots, created_dirs)
@@ -917,8 +922,12 @@ def _checkpoint_locked(ws, rels, message, validator, must_stage=()):
             res = _push(ws)
         except GitError as e:
             if _policy_refusal(e):
-                raise GitError('Local commit %s saved; remote refused: %s' % (sha, e))
+                raise CommittedError(sha, 'Local commit %s saved; remote refused: %s' % (sha, e))
             return {"committed": True, "commit": sha, "pushed": False,
                     "backup_pending": True, "reason": "privacy-unverified"}
+        except BaseException as e:
+            # Interrupted after the commit landed: callers must not roll the files back.
+            e.ask_committed = True
+            raise
         return {"committed": True, "commit": sha, "pushed": res["pushed"],
                 "backup_pending": res["backup_pending"]}
