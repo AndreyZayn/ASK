@@ -6,11 +6,13 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 
 import ask as askapi  # noqa: E402
+from asklib import gitops  # noqa: E402
 from asklib import knowledge_tools as kt  # noqa: E402
 from asklib.mcp_protocol import ToolError  # noqa: E402
 from legacy_fixture import legacy_result  # noqa: E402
@@ -234,6 +236,20 @@ class McpWriteTests(unittest.TestCase):
                 self.assertIn('protected', caught.exception.message)
                 self.assert_untouched(*before)
 
+    def test_case_variants_of_protected_notes_are_refused(self):
+        data = json.loads(self.config.read_text())
+        data['access']['write'] = ['.']
+        self.config.write_text(json.dumps(data))
+        self.w = self.workspace()
+        before = (self.head(), self.snapshot(), self.status())
+        for rel in ('Agents/Rules/x.md', 'agents/rules/x.md', 'AGENTS/RULES/x.md',
+                    'Agents/Roster.md', 'Agents/Ontology.md', 'agents/ROSTER.md', 'AGENTS.md'):
+            with self.subTest(rel):
+                with self.assertRaises(ToolError) as caught:
+                    kt.write(self.w, [{'path': rel, 'content': note('X'), 'base_sha': None}], 'Refused')
+                self.assertIn('protected', caught.exception.message)
+                self.assert_untouched(*before)
+
     def test_read_only_actor_has_no_write_tool(self):
         names = [t.name for t in kt.build_tools(self.workspace(can_write=False))]
         self.assertNotIn('ask_write', names)
@@ -327,6 +343,37 @@ class McpWriteTests(unittest.TestCase):
                                'base_sha': kt.content_sha(original)}], 'Edit')
         self.assertEqual((self.vault / 'Projects/a.md').read_bytes(), original)
         self.assertEqual(self.head(), head)
+        self.assertEqual(self.staged(), '')
+
+    def test_restore_runs_even_when_unstaging_fails(self):
+        original = (self.vault / 'Projects/a.md').read_bytes()
+        broken = note('Alpha', 'Edited.').replace('kind: note\n', '')
+        with mock.patch.object(gitops, '_unstage', side_effect=gitops.GitError('git timed out')):
+            with self.assertRaises(ToolError):
+                kt.write(self.w, [
+                    {'path': 'Projects/a.md', 'content': broken, 'base_sha': kt.content_sha(original)},
+                    {'path': 'Projects/new.md', 'content': note('New'), 'base_sha': None},
+                ], 'Edit')
+        self.assertEqual((self.vault / 'Projects/a.md').read_bytes(), original)
+        self.assertFalse((self.vault / 'Projects/new.md').exists())
+
+    def test_restore_runs_even_when_head_lookup_fails(self):
+        original = (self.vault / 'Projects/a.md').read_bytes()
+        broken = note('Alpha', 'Edited.').replace('kind: note\n', '')
+        real_head = gitops._head
+        calls = []
+
+        def flaky_head(ws):
+            calls.append(1)
+            if len(calls) > 1:
+                raise gitops.GitError('git timed out')
+            return real_head(ws)
+
+        with mock.patch.object(gitops, '_head', side_effect=flaky_head):
+            with self.assertRaises(ToolError):
+                kt.write(self.w, [{'path': 'Projects/a.md', 'content': broken,
+                                   'base_sha': kt.content_sha(original)}], 'Edit')
+        self.assertEqual((self.vault / 'Projects/a.md').read_bytes(), original)
         self.assertEqual(self.staged(), '')
 
 

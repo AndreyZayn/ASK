@@ -376,19 +376,18 @@ def _is_protected(ws, rel):
     if normalized in {name.casefold() for name in WORKSPACE_FILES} or normalized == 'system' or normalized.startswith('system/'):
         return True
     vault, boot = _load_vault(ws)
-    try:
-        vault_rel = (ws / rel).resolve().relative_to(vault.resolve())
-    except ValueError:
+    target = [part.casefold() for part in (ws / rel).resolve().parts]
+    root = [part.casefold() for part in vault.resolve().parts]
+    if target[:len(root)] != root:
         return False
-    vrel = vault_rel.as_posix()
-    parts = vault_rel.parts
+    parts = target[len(root):]
     if not parts:
         return False
-    if len(parts) == 1 and (parts[0].lower() in VAULT_ROOT_PROTECTED or
-                            any(term in parts[0].lower() for term in
+    if len(parts) == 1 and (parts[0] in VAULT_ROOT_PROTECTED or
+                            any(term in parts[0] for term in
                                 ("taxonomy", "ontology", "continuity", "schema", "tags"))):
         return True  # vault-root policy/schema/tag notes
-    if parts[0] == "Agents":
+    if parts[0] == "agents":
         if len(parts) == 2 and parts[1] in ("roster.md", "ontology.md"):
             return True
         if len(parts) >= 2 and parts[1] == "rules":
@@ -846,15 +845,23 @@ def apply_and_checkpoint(workspace, changes, message, validator, actor):
             return _checkpoint_locked(
                 ws, rels, message.strip() + "\n\nASK-Actor: " + actor.strip(), validator)
         except BaseException as exc:
-            head = _head(ws)
+            try:
+                head = _head(ws)
+            except GitError:
+                head = head_before
             if head != head_before:
                 if isinstance(exc, GitError):
                     return {"committed": True, "commit": head, "pushed": False,
                             "backup_pending": True, "reason": "remote-refused",
                             "detail": str(exc)[:500]}
                 raise
-            _unstage(ws, rels, head_before is not None)
-            failed = _restore(ws, rels, snapshots, created_dirs)
+            try:
+                failed = _restore(ws, rels, snapshots, created_dirs)
+            finally:
+                try:
+                    _unstage(ws, rels, head_before is not None)
+                except GitError:
+                    pass
             if failed:
                 raise GitError("could not restore %s after: %s" % (", ".join(failed), exc))
             raise
