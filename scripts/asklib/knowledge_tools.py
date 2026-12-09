@@ -271,6 +271,10 @@ def write(w: Workspace, changes: Any, message: Any) -> Dict[str, Any]:
             findings = text.split(marker, 1)[1]
             raise ToolError("validation failed, nothing was written: " + findings, {"findings": findings})
         raise ToolError(text)
+    except OSError as exc:
+        if getattr(exc, "ask_committed", False):
+            raise ToolError("the change was committed, then this failed: %s" % exc)
+        raise ToolError("write failed, nothing was written: %s" % (exc.strerror or exc))
     out = {"committed": result["committed"], "commit": result.get("commit"),
            "pushed": result["pushed"], "backup_pending": result["backup_pending"], "paths": paths}
     if result.get("reason"):

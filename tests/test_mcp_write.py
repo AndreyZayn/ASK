@@ -300,6 +300,32 @@ class McpWriteTests(unittest.TestCase):
         self.assertEqual((self.vault / 'Projects/a.md').read_bytes(), original)
         self.assertEqual((self.head(), self.status(), self.staged()), before)
 
+    def test_disk_error_reports_nothing_written_and_leaves_no_trace(self):
+        before = (self.head(), self.snapshot(), self.status())
+        with mock.patch.object(gitops, '_write_atomic', side_effect=OSError(28, 'No space left on device')):
+            with self.assertRaises(ToolError) as caught:
+                kt.write(self.w, [{'path': 'Projects/n.md', 'content': note('N'), 'base_sha': None}], 'Add')
+        self.assertTrue(caught.exception.message.startswith('write failed, nothing was written: '))
+        self.assertIn('No space left on device', caught.exception.message)
+        self.assert_untouched(*before)
+
+    def test_disk_error_after_the_commit_does_not_claim_nothing_was_written(self):
+        with mock.patch.object(gitops, '_push', side_effect=OSError(5, 'Input/output error')):
+            with self.assertRaises(ToolError) as caught:
+                kt.write(self.w, self.add_solo(), 'Add solo')
+        self.assertIn('was committed', caught.exception.message)
+        self.assertNotIn('nothing was written', caught.exception.message)
+        self.assertTrue((self.vault / 'Projects/solo.md').exists())
+
+    def test_failed_restore_stays_a_distinct_error(self):
+        original = (self.vault / 'Projects/a.md').read_bytes()
+        with mock.patch.object(gitops, '_write_atomic', side_effect=OSError(28, 'No space left on device')):
+            with self.assertRaises(ToolError) as caught:
+                kt.write(self.w, [{'path': 'Projects/a.md', 'content': note('Alpha', 'Edited.'),
+                                   'base_sha': kt.content_sha(original)}], 'Edit')
+        self.assertIn('could not restore', caught.exception.message)
+        self.assertNotIn('nothing was written', caught.exception.message)
+
     def test_read_only_actor_has_no_write_tool(self):
         names = [t.name for t in kt.build_tools(self.workspace(can_write=False))]
         self.assertNotIn('ask_write', names)

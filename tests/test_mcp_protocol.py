@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import sys
 import unittest
@@ -31,6 +33,19 @@ def request(method, params=None, msg_id=1):
 
 
 class McpProtocolTests(unittest.TestCase):
+    def test_unexpected_exception_is_logged_to_stderr_and_hidden_from_the_client(self):
+        def broken(arguments):
+            raise RuntimeError("disk exploded")
+
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log):
+            response = make_server(broken).handle(
+                request("tools/call", {"name": "ask_echo", "arguments": {}}))
+        self.assertEqual(response["error"], {"code": mcp_protocol.INTERNAL_ERROR, "message": "Internal error"})
+        self.assertNotIn("disk exploded", json.dumps(response))
+        self.assertIn("Traceback", log.getvalue())
+        self.assertIn("RuntimeError: disk exploded", log.getvalue())
+
     def test_constants(self):
         self.assertEqual(mcp_protocol.SUPPORTED_VERSIONS, ("2025-06-18", "2025-03-26"))
         self.assertEqual(mcp_protocol.SERVER_VERSION, "0.1.0")

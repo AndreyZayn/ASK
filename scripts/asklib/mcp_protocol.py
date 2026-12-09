@@ -4,6 +4,8 @@ Transport-agnostic and standard-library only. A transport hands this module one
 decoded JSON-RPC message at a time and sends back whatever `handle` returns.
 """
 import json
+import sys
+import traceback
 from typing import Any, Callable, Dict, List, Optional
 
 SUPPORTED_VERSIONS = ("2025-06-18", "2025-03-26")
@@ -83,6 +85,9 @@ class McpServer:
         except _InvalidParams as exc:
             return _error(msg_id, INVALID_PARAMS, str(exc))
         except Exception:
+            # The client gets a bare error; the operator needs the cause, and stdout is the protocol channel.
+            print("ask mcp: internal error handling %s:\n%s" % (method, traceback.format_exc()),
+                  file=sys.stderr, flush=True)
             return _error(msg_id, INTERNAL_ERROR, "Internal error")
         return {"jsonrpc": "2.0", "id": msg_id, "result": result}
 
