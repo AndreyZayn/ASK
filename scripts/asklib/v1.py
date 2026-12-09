@@ -9,10 +9,10 @@ import shlex
 import subprocess
 import sys
 
-from . import backup, gitops, runtime, validation, setup_checks, onboarding
+from . import backup, gitops, runtime, validation, setup_checks, onboarding, mcp_tokens
 
 VERSION = '1.1.1'
-COMMANDS = {'setup', 'doctor', 'agent', 'checkpoint', 'sync', 'write', 'backup'}
+COMMANDS = {'setup', 'doctor', 'agent', 'checkpoint', 'sync', 'write', 'backup', 'mcp'}
 
 
 def emit(value):
@@ -262,6 +262,14 @@ def dispatch(api, argv):
     p=subs.add_parser('backup'); actions=p.add_subparsers(dest='action',required=True)
     for action in ('enable','disable','run','status'):
         q=actions.add_parser(action); q.add_argument('--config',required=True)
+    p=subs.add_parser('mcp'); groups=p.add_subparsers(dest='group',required=True)
+    token=groups.add_parser('token'); actions=token.add_subparsers(dest='action',required=True)
+    for action in ('add','list','revoke'):
+        q=actions.add_parser(action); q.add_argument('--config',required=True)
+        if action=='add':
+            q.add_argument('--actor',required=True)
+            q.add_argument('--read-only',action='store_true')
+        if action=='revoke': q.add_argument('--id',required=True)
     args=parser.parse_args(argv)
     try:
         if args.command=='setup': return _setup(api,args)
@@ -275,6 +283,10 @@ def dispatch(api, argv):
                 result = runtime.record_verification(cp,args.runtime,_json(Path(args.evidence))) if args.evidence else {'state':'verification-required','instructions':runtime.verification_prompt(cp)}
             else:
                 result=getattr(runtime,{'status':'inspect'}.get(args.action,args.action))(cp,args.runtime)
+        elif args.command=='mcp':
+            if args.action=='add': result=mcp_tokens.add(ws,args.actor,not args.read_only)
+            elif args.action=='list': result={'tokens':mcp_tokens.list_tokens(ws)}
+            else: result=mcp_tokens.revoke(ws,args.id)
         elif args.command=='sync': result=gitops.sync(ws)
         elif args.command=='checkpoint':
             _check_write_scope(api,cp,ctx,args.files,args.owner_approved)
