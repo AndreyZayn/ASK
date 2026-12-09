@@ -16,6 +16,8 @@ These tests establish the documented macOS workflow, not universal behavior acro
 
 GitHub private repository history provides the remote backup. It is not protection against every form of deletion or account loss. No additional local-backup system, hosted service, automatic AI maintenance, or migration importer is included in V1.
 
+Note (2026-12-09): a later release adds an optional MCP server (`ask.py mcp serve`, see [mcp.md](mcp.md)); this record predates it.
+
 ## Expanded starter verification — 2026-11-10
 
 The expanded starter was checked in temporary synthetic workspaces. No real runtime configuration, private vault, provider account, or scheduled job was changed during these checks.

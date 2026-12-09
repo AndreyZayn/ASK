@@ -6,7 +6,7 @@ ASK is a complete local working system containing an Obsidian-compatible knowled
 
 - `templates/vault/` contains neutral Markdown notes copied into a new private workspace. The default bootstrap order is `date.md`, `INDEX.md`, `agents.md`, `knowledge-map.md`.
 - `scripts/note_schema.py` defines generic machine validation rules; the vault describes the corresponding human-readable schema.
-- `scripts/ask.py` is the Python 3.9+ standard-library entry point. The V1 controller provides setup, runtime connection and status, write markers, scoped checkpoints, sync, backup, validation, bootstrap output, and graph export. See [install.md](install.md), [runtime.md](runtime.md), and [backup.md](backup.md).
+- `scripts/ask.py` is the Python 3.9+ standard-library entry point. The V1 controller provides setup, runtime connection and status, write markers, scoped checkpoints, sync, backup, validation, bootstrap output, graph export, and the optional MCP server (`mcp`). See [install.md](install.md), [runtime.md](runtime.md), and [backup.md](backup.md).
 - The installed `system/` contains scripts, schemas, templates and guides; `artifacts/` holds private working files outside the graph. The installed scripts are the execution source for hooks, agent guidance and scheduled backup.
 - `install-manifest.json` lists the reviewed distribution files copied into an installation. Update it when adding or removing public scripts, schemas, templates, documentation or the root README/license; unlisted local checkout files are never installed.
 - Default workspace locations and validation rules are defined in installed scripts. Existing legacy `ask.json` installations remain readable without migration.

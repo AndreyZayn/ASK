@@ -14,7 +14,7 @@ Status and doctor emit JSON. `agent verify` prints a procedure; it does **not** 
 
 An authenticated remote session can be tested through an owner-provided connection, but neither configuration nor a local test proves a remote session works. Cursor and generic runtimes may require manual persistence and proof; unsupported registration must be reported rather than silently skipped.
 
-The default `init` command remains a lower-level local bootstrap with read-only declarations; `bootstrap --config PATH` prints an adapter, not a runtime connection. No note or instruction text enforces filesystem or service permissions. Limit those in the runtime itself and obtain owner authorization for writes, publication, and external actions.
+The default `init` command remains a lower-level local bootstrap with read-only declarations; `bootstrap --config PATH` prints an adapter, not a runtime connection. No note or instruction text enforces filesystem or service permissions, except in the optional MCP server, which enforces access declarations ([mcp.md](mcp.md)). Limit those in the runtime itself and obtain owner authorization for writes, publication, and external actions.
 
 ## Runtime support matrix
 
