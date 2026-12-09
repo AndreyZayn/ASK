@@ -18,28 +18,49 @@ STORE_NAME = "mcp-tokens.json"
 ACTOR_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}\Z")
 
 
+ID_RE = re.compile(r"^t_[0-9a-f]{8}\Z")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
+
+
 def _store_path(ws):
-    return gitops._ask_dir(Path(ws)) / STORE_NAME
+    try:
+        return gitops._ask_dir(Path(ws)) / STORE_NAME
+    except (gitops.GitError, OSError) as exc:
+        raise ValueError("token store unavailable: %s" % exc)
 
 
 def _digest(token):
     return hashlib.sha256(token.encode("utf-8", "surrogatepass")).hexdigest()
 
 
+def _valid_entry(t):
+    return (isinstance(t, dict)
+            and isinstance(t.get("id"), str) and ID_RE.match(t["id"])
+            and isinstance(t.get("actor"), str) and ACTOR_RE.match(t["actor"])
+            and isinstance(t.get("write"), bool)
+            and isinstance(t.get("created"), str)
+            and isinstance(t.get("sha256"), str) and SHA256_RE.match(t["sha256"]))
+
+
 def _load(path):
+    """Return the stored entries; a missing store means no tokens.
+
+    Anything else wrong with the store raises ValueError, so callers never see
+    OSError or TypeError and a damaged store can never authenticate.
+    """
     if path.is_symlink():
         raise ValueError("refusing symlinked token store")
     try:
         raw = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return []
+    except (OSError, ValueError) as exc:
+        raise ValueError("token store is unreadable: %s: %s" % (path, exc))
     try:
         tokens = json.loads(raw)["tokens"]
-        if not isinstance(tokens, list) or not all(
-                isinstance(t, dict) and {"id", "actor", "write", "created", "sha256"} <= set(t)
-                for t in tokens):
+        if not isinstance(tokens, list) or not all(_valid_entry(t) for t in tokens):
             raise ValueError
-    except (ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError, RecursionError):
         raise ValueError("token store is corrupt: %s" % path)
     return tokens
 

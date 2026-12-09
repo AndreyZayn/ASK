@@ -91,14 +91,106 @@ class McpTokenStoreTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'token store'):
             mcp_tokens.add(self.ws, 'codex', False)
 
+    def assert_store_error(self, pattern='token store'):
+        """Every public entry point must fail closed with ValueError."""
+        calls = {
+            'verify': lambda: mcp_tokens.verify(self.ws, 'ask_x'),
+            'list': lambda: mcp_tokens.list_tokens(self.ws),
+            'revoke': lambda: mcp_tokens.revoke(self.ws, 't_00000000'),
+            'add': lambda: mcp_tokens.add(self.ws, 'codex', False),
+        }
+        for name, call in calls.items():
+            with self.subTest(call=name):
+                with self.assertRaisesRegex(ValueError, pattern):
+                    call()
+
+    def write_entries(self, *entries):
+        (self.ws / '.ask').mkdir(exist_ok=True)
+        self.store.write_text(json.dumps({'version': 1, 'tokens': list(entries)}),
+                              encoding='utf-8')
+
+    @staticmethod
+    def entry(**overrides):
+        base = {'id': 't_0123abcd', 'actor': 'codex', 'write': False,
+                'created': '2026-01-01T00:00:00Z', 'sha256': 'a' * 64}
+        base.update(overrides)
+        return base
+
     @unittest.skipUnless(hasattr(os, 'symlink'), 'needs symlinks')
     def test_symlinked_ask_dir_refused(self):
         elsewhere = self.ws / 'elsewhere'
         elsewhere.mkdir()
         (self.ws / '.ask').symlink_to(elsewhere)
-        with self.assertRaises(Exception):
-            mcp_tokens.add(self.ws, 'codex', False)
+        self.assert_store_error('token store')
         self.assertEqual(list(elsewhere.iterdir()), [])
+
+    def test_ask_path_not_a_directory_refused(self):
+        (self.ws / '.ask').write_text('x', encoding='utf-8')
+        self.assert_store_error('token store')
+
+    def test_store_path_is_directory_refused(self):
+        self.store.mkdir(parents=True)
+        self.assert_store_error('token store')
+
+    @unittest.skipUnless(hasattr(os, 'symlink'), 'needs symlinks')
+    def test_symlinked_store_file_refused(self):
+        (self.ws / '.ask').mkdir()
+        target = self.ws / 'target.json'
+        target.write_text('{"tokens": []}', encoding='utf-8')
+        self.store.symlink_to(target)
+        self.assert_store_error('token store')
+
+    @unittest.skipIf(hasattr(os, 'geteuid') and os.geteuid() == 0, 'root ignores modes')
+    def test_unreadable_store_refused(self):
+        mcp_tokens.add(self.ws, 'claude-code', True)
+        self.store.chmod(0)
+        self.addCleanup(self.store.chmod, 0o600)
+        self.assert_store_error('token store')
+
+    def test_non_utf8_store_refused(self):
+        (self.ws / '.ask').mkdir()
+        self.store.write_bytes(b'\xff\xfe\x00')
+        self.assert_store_error('token store')
+
+    def test_non_object_store_refused(self):
+        (self.ws / '.ask').mkdir()
+        for raw in ('[]', 'null', '{"tokens": {}}', '{"tokens": [1]}'):
+            with self.subTest(raw=raw):
+                self.store.write_text(raw, encoding='utf-8')
+                self.assert_store_error('token store')
+
+    def test_non_str_sha256_refused(self):
+        for bad in (7, None, ['a' * 64], {'x': 1}, True):
+            with self.subTest(sha256=bad):
+                self.write_entries(self.entry(sha256=bad))
+                self.assert_store_error('token store')
+
+    def test_malformed_sha256_refused(self):
+        for bad in ('z' * 64, 'A' * 64, 'a' * 63, 'a' * 65, '', 'a' * 63 + '\u00e9',
+                    'a' * 64 + '\n'):
+            with self.subTest(sha256=bad):
+                self.write_entries(self.entry(sha256=bad))
+                self.assert_store_error('token store')
+
+    def test_malformed_entry_fields_refused(self):
+        bad_fields = {
+            'id': (7, None, 't_xyz', 't_0123ABCD', 't_0123abcd\n', 'x_0123abcd'),
+            'actor': (7, None, '', 'has space', 'x' * 65, 'a\n'),
+            'write': ('yes', 1, 0, None),
+            'created': (7, None, ['x']),
+        }
+        for field, values in bad_fields.items():
+            for bad in values:
+                with self.subTest(field=field, value=bad):
+                    self.write_entries(self.entry(**{field: bad}))
+                    self.assert_store_error('token store')
+
+    def test_valid_store_with_good_entry_still_loads(self):
+        self.write_entries(self.entry())
+        self.assertEqual(mcp_tokens.list_tokens(self.ws),
+                         [{'id': 't_0123abcd', 'actor': 'codex', 'write': False,
+                           'created': '2026-01-01T00:00:00Z'}])
+        self.assertIsNone(mcp_tokens.verify(self.ws, 'ask_x'))
 
 
 class McpTokenCliTests(unittest.TestCase):
