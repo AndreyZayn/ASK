@@ -46,6 +46,25 @@ class WholeWorkspaceTest(unittest.TestCase):
             self.assertFalse((workspace/'system').exists())
             self.assertIn(str(SOURCE/'scripts/ask.py'), (workspace/'.ask/hooks/pre-commit').read_text())
 
+    def test_installed_tools_serve_mcp_and_include_its_guide(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            workspace = root/'ASK'
+            env = dict(os.environ, HOME=str(root/'home'), GIT_CONFIG_NOSYSTEM='1')
+            (root/'home').mkdir()
+            setup = subprocess.run([sys.executable, str(SOURCE/'scripts/ask.py'), 'setup', '--workspace', str(workspace)],
+                                   text=True, capture_output=True, env=env)
+            self.assertEqual(json.loads(setup.stdout)['state'], 'setup-pending', setup.stdout)
+            self.assertTrue((workspace/'system/docs/mcp.md').is_file())
+            installed = workspace/'system/scripts/ask.py'
+            for args in (['mcp', 'serve', '--help'], ['mcp', 'token', 'add', '--help']):
+                result = subprocess.run([sys.executable, str(installed)] + args, text=True, capture_output=True, env=env)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            serve = subprocess.run([sys.executable, str(installed), 'mcp', 'serve', '--help'],
+                                   text=True, capture_output=True, env=env)
+            self.assertIn('--stdio', serve.stdout)
+            self.assertIn('--http', serve.stdout)
+
     def test_existing_install_refuses_symlinked_tool_for_hook_and_runtime(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
