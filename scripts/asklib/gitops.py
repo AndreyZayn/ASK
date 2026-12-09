@@ -4,6 +4,7 @@
 No network except through the installed `gh` CLI (repo visibility checks and
 creation) and Git remote operations. No force-push, no stash, no rebase.
 """
+import hashlib
 import json
 import os
 import re
@@ -336,8 +337,8 @@ def _is_secret_or_state(rel):
     return False
 
 
-def _check_rel(ws, value):
-    if not isinstance(value, str) or not value:
+def _check_rel(ws, value, must_exist=True):
+    if not isinstance(value, str) or not value or "\0" in value:
         raise GitError("path must be a non-empty relative path")
     if "\\" in value:
         raise GitError("unsafe path: %s" % value)
@@ -363,8 +364,9 @@ def _check_rel(ws, value):
         raise GitError("refused secret/state path: %s" % value)
     if full.is_dir():
         raise GitError("checkpoint paths must name individual files: %s" % value)
-    if not full.exists() and _git(ws, "ls-files", "--error-unmatch", "--",
-                                  p.as_posix(), check=False).returncode != 0:
+    if must_exist and not full.exists() and _git(
+            ws, "ls-files", "--error-unmatch", "--", p.as_posix(),
+            check=False).returncode != 0:
         raise GitError("checkpoint path does not exist or track a deletion: %s" % value)
     return p.as_posix()
 
@@ -715,6 +717,147 @@ def checkpoint(workspace, paths, message, validator, owner_approved=False,
     _acquire_lock(ws)
     try:
         return _checkpoint_locked(ws, rels, message, validator)
+    finally:
+        _release_lock(ws)
+
+
+def blob_sha(data):
+    """Git blob SHA-1, identical to `git hash-object`."""
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def _write_atomic(path, data, mode):
+    tmp = path.with_name(".%s.%s.tmp" % (path.name, secrets.token_hex(4)))
+    fd = os.open(str(tmp), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if mode is not None:
+            os.chmod(str(tmp), mode)
+        os.replace(str(tmp), str(path))
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _head(ws):
+    proc = _git(ws, "rev-parse", "--verify", "HEAD", check=False)
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def _unstage(ws, rels, has_head):
+    if has_head:
+        _git(ws, "reset", "-q", "--", *rels, check=False)
+    else:
+        _git(ws, "rm", "--cached", "-q", "--ignore-unmatch", "--", *rels, check=False)
+
+
+def _restore(ws, rels, snapshots, created_dirs):
+    failed = []
+    for rel in rels:
+        data, mode = snapshots[rel]
+        path = ws / rel
+        try:
+            if data is None:
+                if path.exists() or path.is_symlink():
+                    path.unlink()
+            else:
+                _write_atomic(path, data, mode)
+        except OSError:
+            failed.append(rel)
+    for directory in sorted(created_dirs, key=lambda p: len(p.parts), reverse=True):
+        try:
+            directory.rmdir()
+        except OSError:
+            pass
+    return failed
+
+
+def apply_and_checkpoint(workspace, changes, message, validator, actor):
+    """Write or delete files, validate the staged snapshot, commit and push.
+
+    Each change is {"rel", "content" (bytes, or None to delete), "base_sha"}.
+    Everything happens under one lock. If anything fails before the commit,
+    every touched file returns to its exact prior bytes and nothing stays staged.
+    """
+    ws = _ensure_root(workspace)
+    if not isinstance(changes, (list, tuple)) or not changes:
+        raise GitError("changes must be a non-empty list")
+    if not isinstance(message, str) or not message.strip():
+        raise GitError("message must be a non-empty string")
+    if not callable(validator):
+        raise GitError("validator must be callable")
+    if (not isinstance(actor, str) or not actor.strip()
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in actor)):
+        raise GitError("actor must be a non-empty single-line string")
+    plan = []
+    for change in changes:
+        content, base = change.get("content"), change.get("base_sha")
+        if content is not None and not isinstance(content, bytes):
+            raise GitError("content must be bytes or None")
+        if base is not None and not isinstance(base, str):
+            raise GitError("base_sha must be a string or None")
+        rel = _check_rel(ws, change.get("rel"), must_exist=False)
+        if content is None and base is None:
+            raise GitError("delete requires base_sha: %s" % rel)
+        if _is_protected(ws, rel):
+            raise GitError("protected path needs owner approval: %s" % rel)
+        plan.append((rel, content, base))
+    rels = [rel for rel, _, _ in plan]
+    if len(set(rels)) != len(rels):
+        raise GitError("duplicate paths in changes")
+    _acquire_lock(ws)
+    try:
+        porc = _porcelain(ws)
+        if porc["conflicts"]:
+            raise GitError("unresolved conflict present")
+        if porc["staged"]:
+            raise GitError("preexisting staged file present, refusing: %s" % porc["staged"][0])
+        snapshots = {}
+        for rel, _, base in plan:
+            path = ws / rel
+            data = path.read_bytes() if path.is_file() else None
+            current = blob_sha(data) if data is not None else None
+            if current != base:
+                raise GitError("conflict: %s expected %s found %s"
+                               % (rel, base or "absent", current or "absent"))
+            snapshots[rel] = (data, path.stat().st_mode & 0o777 if data is not None else None)
+        head_before = _head(ws)
+        created_dirs = []
+        try:
+            for rel, content, _ in plan:
+                path = ws / rel
+                if content is None:
+                    path.unlink()
+                    continue
+                missing = []
+                parent = path.parent
+                while not parent.exists():
+                    missing.append(parent)
+                    parent = parent.parent
+                path.parent.mkdir(parents=True, exist_ok=True)
+                created_dirs.extend(missing)
+                _write_atomic(path, content, snapshots[rel][1])
+            return _checkpoint_locked(
+                ws, rels, message.strip() + "\n\nASK-Actor: " + actor.strip(), validator)
+        except BaseException as exc:
+            head = _head(ws)
+            if head != head_before:
+                if isinstance(exc, GitError):
+                    return {"committed": True, "commit": head, "pushed": False,
+                            "backup_pending": True, "reason": "remote-refused",
+                            "detail": str(exc)[:500]}
+                raise
+            _unstage(ws, rels, head_before is not None)
+            failed = _restore(ws, rels, snapshots, created_dirs)
+            if failed:
+                raise GitError("could not restore %s after: %s" % (", ".join(failed), exc))
+            raise
     finally:
         _release_lock(ws)
 

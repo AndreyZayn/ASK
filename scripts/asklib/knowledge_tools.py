@@ -2,15 +2,15 @@
 
 Every path is checked against the workspace's read access before a file is opened.
 """
-import hashlib
 import importlib
 import os
 import re
+import threading
 from datetime import date
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from . import v1
+from . import gitops, v1
 from .mcp_protocol import Tool, ToolError
 
 SERVER_INSTRUCTIONS = (
@@ -22,6 +22,8 @@ SERVER_INSTRUCTIONS = (
     "same ask_write call so the knowledge base stays valid.\n"
 )
 
+MAX_CHANGES = 20
+MAX_CONTENT_BYTES = 524_288
 MAX_LIMIT = 50
 SNIPPET_LENGTH = 160
 BODY_HIT_CAP = 10
@@ -29,7 +31,7 @@ BODY_HIT_CAP = 10
 
 def content_sha(data: bytes) -> str:
     """Git blob SHA-1, identical to `git hash-object`."""
-    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+    return gitops.blob_sha(data)
 
 
 class Workspace:
@@ -45,8 +47,8 @@ def _covers(roots: List[str], rel: str) -> bool:
     return any(root == "." or rel == root or rel.startswith(root + "/") for root in roots)
 
 
-def _note_rel(w: Workspace, path: Any) -> str:
-    """Validate a vault-relative note path for reading and return it in POSIX form."""
+def _note_rel(w: Workspace, path: Any, access: str = "read") -> str:
+    """Validate a vault-relative note path against ``access`` ("read" or "write"); return it in POSIX form."""
     if not isinstance(path, str) or not path or "\0" in path:
         raise ToolError("path must be a non-empty relative path")
     try:
@@ -56,8 +58,8 @@ def _note_rel(w: Workspace, path: Any) -> str:
     parts = rel.split("/")
     if not rel.endswith(".md") or any(part.startswith(".") for part in parts):
         raise ToolError("path must be a visible .md note: " + path)
-    if not _covers(w.ctx["access"]["read"], rel):
-        raise ToolError("path is outside the readable area: " + path)
+    if not _covers(w.ctx["access"][access], rel):
+        raise ToolError("path is outside the %s area: %s" % ("readable" if access == "read" else "writable", path))
     return rel
 
 
@@ -166,11 +168,91 @@ def search(w: Workspace, query: str, limit: int = 20, path_prefix: Optional[str]
     return {"results": results[:limit]}
 
 
+_write_lock = threading.Lock()
+
+
+def _parse_change(w: Workspace, index: int, change: Any) -> Dict[str, Any]:
+    label = "changes[%d]" % index
+    if not isinstance(change, dict):
+        raise ToolError("%s must be an object" % label)
+    unknown = set(change) - {"path", "content", "delete", "base_sha"}
+    if unknown:
+        raise ToolError("%s has unknown fields: %s" % (label, ", ".join(sorted(unknown))))
+    rel = _note_rel(w, change.get("path"), "write")
+    target = w.ctx["vault"] / rel
+    try:
+        w.api.check_inside_symlinks(w.ctx["vault"], target)
+    except w.api.AskError as exc:
+        raise ToolError(str(exc))
+    base = change.get("base_sha")
+    if base is not None and (not isinstance(base, str) or not re.fullmatch(r"[0-9a-f]{40}", base)):
+        raise ToolError("%s base_sha must be a 40-character hex sha or null" % label)
+    delete = change.get("delete", False)
+    if not isinstance(delete, bool):
+        raise ToolError("%s delete must be true or false" % label)
+    if delete:
+        if "content" in change:
+            raise ToolError("%s cannot carry content when deleting" % label)
+        if base is None:
+            raise ToolError("%s needs the base_sha you read before deleting %s" % (label, rel))
+        data = None
+    else:
+        content = change.get("content")
+        if not isinstance(content, str):
+            raise ToolError("%s content must be a string" % label)
+        if "\0" in content:
+            raise ToolError("%s content must not contain a NUL byte" % label)
+        try:
+            data = content.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ToolError("%s content is not valid UTF-8 text" % label)
+        if len(data) > MAX_CONTENT_BYTES:
+            raise ToolError("%s content is larger than %d bytes" % (label, MAX_CONTENT_BYTES))
+    return {"path": rel, "ws_rel": (target.relative_to(w.ws)).as_posix(), "content": data, "base_sha": base}
+
+
+def write(w: Workspace, changes: Any, message: Any) -> Dict[str, Any]:
+    if not w.can_write:
+        raise ToolError("this actor has no write access")
+    if not isinstance(changes, list) or not 1 <= len(changes) <= MAX_CHANGES:
+        raise ToolError("changes must be a list of 1 to %d items" % MAX_CHANGES)
+    if not isinstance(message, str) or not message.strip():
+        raise ToolError("message must be a non-empty string")
+    parsed = [_parse_change(w, i, change) for i, change in enumerate(changes)]
+    paths = [p["path"] for p in parsed]
+    if len(set(paths)) != len(paths):
+        raise ToolError("changes must not repeat a path")
+    try:
+        v1._check_write_scope(w.api, w.cp, w.ctx, [p["ws_rel"] for p in parsed], False)
+    except w.api.AskError as exc:
+        raise ToolError(str(exc))
+    prefix = w.ctx["vault"].relative_to(w.ws).as_posix() + "/"
+    gitops_changes = [{"rel": p["ws_rel"], "content": p["content"], "base_sha": p["base_sha"]} for p in parsed]
+    try:
+        with _write_lock:
+            result = gitops.apply_and_checkpoint(
+                w.ws, gitops_changes, message, lambda: v1._assert_valid(w.api, w.cp, staged=True), w.actor)
+    except (gitops.GitError, w.api.AskError) as exc:
+        text = str(exc).replace(prefix, "")
+        if text.startswith("conflict: "):
+            raise ToolError(text)
+        marker = "validator rejected staged snapshot: "
+        if marker in text:
+            findings = text.split(marker, 1)[1]
+            raise ToolError("validation failed, nothing was written: " + findings, {"findings": findings})
+        raise ToolError(text)
+    out = {"committed": result["committed"], "commit": result.get("commit"),
+           "pushed": result["pushed"], "backup_pending": result["backup_pending"], "paths": paths}
+    if result.get("reason"):
+        out["reason"] = result["reason"]
+    return out
+
+
 def build_tools(w: Workspace) -> List[Tool]:
     def call_search(arguments: dict) -> dict:
         return search(w, arguments.get("query"), arguments.get("limit", 20), arguments.get("path_prefix"))
 
-    return [
+    tool_list = [
         Tool(
             "ask_bootstrap",
             "Return today's date and the bootstrap notes (with their sha). Call this first.",
@@ -205,3 +287,36 @@ def build_tools(w: Workspace) -> List[Tool]:
             lambda arguments: read(w, arguments.get("path")),
         ),
     ]
+    if w.can_write:
+        tool_list.append(Tool(
+            "ask_write",
+            "Create, update or delete notes in one validated, committed change. Include the matching "
+            "INDEX update in the same call. Each item is {path, content, base_sha} to create or update "
+            "(base_sha is the sha you read, or null to create a new note) or {path, delete: true, base_sha} "
+            "to delete. If validation fails or a note changed since you read it, nothing is written.",
+            {
+                "type": "object",
+                "properties": {
+                    "changes": {
+                        "type": "array", "minItems": 1, "maxItems": MAX_CHANGES,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": {"type": "string", "description": "Vault-relative .md path."},
+                                "content": {"type": "string", "description": "Full note text. Omit when deleting."},
+                                "delete": {"type": "boolean", "description": "Delete the note (needs base_sha)."},
+                                "base_sha": {"type": ["string", "null"],
+                                             "description": "sha from ask_read; null when creating a new note."},
+                            },
+                            "required": ["path"],
+                            "additionalProperties": False,
+                        },
+                    },
+                    "message": {"type": "string", "description": "Commit message describing the change."},
+                },
+                "required": ["changes", "message"],
+                "additionalProperties": False,
+            },
+            lambda arguments: write(w, arguments.get("changes"), arguments.get("message")),
+        ))
+    return tool_list
