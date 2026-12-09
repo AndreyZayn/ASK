@@ -6,6 +6,7 @@ import importlib
 import os
 import re
 import threading
+import unicodedata
 from datetime import date
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -60,7 +61,36 @@ def _note_rel(w: Workspace, path: Any, access: str = "read") -> str:
         raise ToolError("path must be a visible .md note: " + path)
     if not _covers(w.ctx["access"][access], rel):
         raise ToolError("path is outside the %s area: %s" % ("readable" if access == "read" else "writable", path))
+    on_disk = _case_mismatch(w.ctx["vault"], parts)
+    if on_disk is not None:
+        ws_rel = (w.ctx["vault"] / rel).relative_to(w.ws).as_posix()
+        if access == "write" and gitops.is_protected(w.ws, ws_rel):
+            raise ToolError("protected path needs owner approval: " + rel)
+        raise ToolError("path case does not match existing note: " + on_disk)
     return rel
+
+
+def _case_mismatch(vault: Path, parts: List[str]) -> Optional[str]:
+    """Return the on-disk spelling when an existing component only matches the path by case.
+
+    A case-insensitive filesystem opens the wrong-case name, but git and the validator work
+    on the real one, so such a path must never reach a read or a write.
+    """
+    current = vault
+    spelled = []
+    for index, part in enumerate(parts):
+        if not os.path.lexists(str(current / part)):
+            spelled.extend(parts[index:])
+            break
+        names = os.listdir(str(current))
+        real = part
+        if part not in names:
+            folded = unicodedata.normalize("NFC", part).casefold()
+            real = next((n for n in sorted(names)
+                         if unicodedata.normalize("NFC", n).casefold() == folded), part)
+        spelled.append(real)
+        current = current / real
+    return "/".join(spelled) if spelled != parts else None
 
 
 def read(w: Workspace, path: str) -> Dict[str, str]:
@@ -220,8 +250,8 @@ def write(w: Workspace, changes: Any, message: Any) -> Dict[str, Any]:
         raise ToolError("message must be a non-empty string")
     parsed = [_parse_change(w, i, change) for i, change in enumerate(changes)]
     paths = [p["path"] for p in parsed]
-    if len(set(paths)) != len(paths):
-        raise ToolError("changes must not repeat a path")
+    if len({unicodedata.normalize("NFC", p).casefold() for p in paths}) != len(paths):
+        raise ToolError("changes must not repeat a path (paths are compared ignoring case)")
     try:
         v1._check_write_scope(w.api, w.cp, w.ctx, [p["ws_rel"] for p in parsed], False)
     except w.api.AskError as exc:

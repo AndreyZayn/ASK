@@ -842,8 +842,9 @@ def apply_and_checkpoint(workspace, changes, message, validator, actor):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 created_dirs.extend(missing)
                 _write_atomic(path, content, snapshots[rel][1])
+            changed = {rel for rel, content, _ in plan if content != snapshots[rel][0]}
             return _checkpoint_locked(
-                ws, rels, message.strip() + "\n\nASK-Actor: " + actor.strip(), validator)
+                ws, rels, message.strip() + "\n\nASK-Actor: " + actor.strip(), validator, changed)
         except BaseException as exc:
             try:
                 head = _head(ws)
@@ -869,7 +870,7 @@ def apply_and_checkpoint(workspace, changes, message, validator, actor):
         _release_lock(ws)
 
 
-def _checkpoint_locked(ws, rels, message, validator):
+def _checkpoint_locked(ws, rels, message, validator, must_stage=()):
         porc = _porcelain(ws)
         if porc["conflicts"]:
             raise GitError("unresolved conflict present")
@@ -882,6 +883,11 @@ def _checkpoint_locked(ws, rels, message, validator):
                 "user.name 'Your Name' && git -C %s config "
                 "user.email 'you@example.com'" % (ws, ws))
         _git(ws, "add", "-A", "--", *rels)
+        if must_stage:
+            staged = set(_git(ws, "diff", "--cached", "--name-only", "--no-renames", "-z").stdout.split("\0"))
+            missing = sorted(set(must_stage) - staged)
+            if missing:
+                raise GitError("changed file was not staged: %s" % ", ".join(missing[:5]))
         if _git(ws, "diff", "--cached", "--quiet", check=False).returncode == 0:
             res = _push(ws) if (_ahead_behind(ws)["ahead"] > 0 or
                                 _upstream(ws) is None) else \

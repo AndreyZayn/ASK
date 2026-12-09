@@ -32,6 +32,15 @@ def index_text(*entries):
             '- [[Projects/Archive/INDEX]] - explicit historical lookup only\n\nRouting: [[knowledge-map]]\n')
 
 
+def _case_insensitive_fs():
+    with tempfile.TemporaryDirectory() as tmp:
+        (Path(tmp) / 'probe.txt').write_text('x')
+        return (Path(tmp) / 'PROBE.TXT').exists()
+
+
+CASE_INSENSITIVE = _case_insensitive_fs()
+
+
 def git(ws, *args):
     proc = subprocess.run(['git', *args], cwd=str(ws), capture_output=True, text=True)
     if proc.returncode:
@@ -249,6 +258,47 @@ class McpWriteTests(unittest.TestCase):
                     kt.write(self.w, [{'path': rel, 'content': note('X'), 'base_sha': None}], 'Refused')
                 self.assertIn('protected', caught.exception.message)
                 self.assert_untouched(*before)
+
+    @unittest.skipUnless(CASE_INSENSITIVE, 'needs a case-insensitive filesystem')
+    def test_wrong_case_path_is_refused_on_read(self):
+        for rel in ('Projects/A.md', 'projects/a.md', 'PROJECTS/A.md'):
+            with self.subTest(rel):
+                with self.assertRaises(ToolError) as caught:
+                    kt.read(self.w, rel)
+                self.assertIn('path case does not match existing note', caught.exception.message)
+                self.assertIn('Projects/a.md', caught.exception.message)
+
+    @unittest.skipUnless(CASE_INSENSITIVE, 'needs a case-insensitive filesystem')
+    def test_wrong_case_path_is_refused_on_write_and_delete(self):
+        sha = self.sha_of('Projects/a.md')
+        before = (self.head(), self.snapshot(), self.status())
+        for change in ({'path': 'Projects/A.md', 'content': 'no frontmatter\n', 'base_sha': sha},
+                       {'path': 'Projects/A.md', 'delete': True, 'base_sha': sha}):
+            with self.subTest(change):
+                with self.assertRaises(ToolError) as caught:
+                    kt.write(self.w, [change], 'Wrong case')
+                self.assertIn('path case does not match existing note', caught.exception.message)
+                self.assert_untouched(*before)
+
+    def test_paths_equal_under_casefold_are_refused(self):
+        before = (self.head(), self.snapshot(), self.status())
+        with self.assertRaises(ToolError) as caught:
+            kt.write(self.w, [{'path': 'Projects/n.md', 'content': note('N'), 'base_sha': None},
+                              {'path': 'Projects/N.md', 'content': note('N2'), 'base_sha': None}], 'Twice')
+        self.assertIn('repeat a path', caught.exception.message)
+        self.assert_untouched(*before)
+
+    @unittest.skipUnless(CASE_INSENSITIVE, 'needs a case-insensitive filesystem')
+    def test_checkpoint_that_stages_nothing_for_a_changed_file_fails_and_restores(self):
+        original = (self.vault / 'Projects/a.md').read_bytes()
+        before = (self.head(), self.status(), self.staged())
+        with self.assertRaises(gitops.GitError) as caught:
+            gitops.apply_and_checkpoint(
+                self.ws, [{'rel': 'Knowledge Base/Projects/A.md', 'content': b'bad\n',
+                           'base_sha': kt.content_sha(original)}], 'Wrong case', lambda: None, 'tester')
+        self.assertIn('not staged', str(caught.exception))
+        self.assertEqual((self.vault / 'Projects/a.md').read_bytes(), original)
+        self.assertEqual((self.head(), self.status(), self.staged()), before)
 
     def test_read_only_actor_has_no_write_tool(self):
         names = [t.name for t in kt.build_tools(self.workspace(can_write=False))]
