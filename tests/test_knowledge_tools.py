@@ -86,6 +86,12 @@ class KnowledgeToolsTests(unittest.TestCase):
         (result,) = kt.search(self.workspace(), 'lantern')['results']
         self.assertEqual((result['title'], result['description']), ('Heading title', ''))
 
+    def test_search_heading_title_keeps_trailing_s_and_drops_trailing_spaces(self):
+        self.put('Notes/plans.md', '# Lantern plans\n\nlantern body\n')
+        self.put('Notes/spaced.md', '# Notes   \n\nlantern body\n')
+        titles = {r['path']: r['title'] for r in kt.search(self.workspace(), 'lantern')['results']}
+        self.assertEqual(titles, {'Notes/plans.md': 'Lantern plans', 'Notes/spaced.md': 'Notes'})
+
     def test_search_snippet_and_limit(self):
         for i in range(3):
             self.put('Notes/n%d.md' % i, note('T%d' % i, 'D', ('filler ' * 80) + 'the lantern glows ' + ('more ' * 80)))

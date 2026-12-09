@@ -97,7 +97,7 @@ def _title_and_description(w: Workspace, rel: str, text: str):
         meta, body = {}, text
     title = _scalar(meta, "title")
     if not title:
-        heading = re.search(r"^# +(.+?)s*$", body, re.MULTILINE)
+        heading = re.search(r"^# +(.+?)\s*$", body, re.MULTILINE)
         title = heading.group(1) if heading else Path(rel).stem
     return title, _scalar(meta, "description"), body
 
