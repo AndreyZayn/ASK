@@ -455,6 +455,36 @@ class GitopsTests(unittest.TestCase):
         finally:
             gitops._release_lock(self.ws)
 
+    def test_lock_of_a_dead_process_is_reclaimed(self):
+        gitops.initialize(self.ws)
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        gitops._ask_dir(self.ws)
+        lock = gitops._lock_path(self.ws)
+        lock.write_text(json.dumps({"pid": dead.pid, "time": 0}), encoding="utf-8")
+        gitops._acquire_lock(self.ws)
+        try:
+            self.assertEqual(json.loads(lock.read_text(encoding="utf-8"))["pid"], os.getpid())
+        finally:
+            gitops._release_lock(self.ws)
+        self.assertFalse(lock.exists())
+
+    def test_lock_of_a_live_or_unreadable_owner_is_kept_and_named(self):
+        gitops.initialize(self.ws)
+        gitops._ask_dir(self.ws)
+        lock = gitops._lock_path(self.ws)
+        alive = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(alive.wait)
+        self.addCleanup(alive.kill)
+        for content in (json.dumps({"pid": alive.pid, "time": 0}), "not json",
+                        json.dumps({"time": 0}), json.dumps({"pid": "x"})):
+            with self.subTest(content=content):
+                lock.write_text(content, encoding="utf-8")
+                with self.assertRaises(gitops.GitError) as caught:
+                    gitops._acquire_lock(self.ws)
+                self.assertIn(str(lock), str(caught.exception))
+                self.assertEqual(lock.read_text(encoding="utf-8"), content)
+
     def test_runtime_symlink_is_never_written(self):
         gitops.initialize(self.ws)
         outside = self.base / "outside-state"

@@ -3,10 +3,13 @@
 Both hand decoded JSON-RPC messages to `McpServer`. Logs go to stderr only:
 on stdio, stdout must carry nothing but JSON-RPC lines.
 """
+import contextlib
 import ipaddress
 import json
+import signal
 import socket
 import sys
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, List, Optional, Tuple
 from urllib.parse import urlsplit
@@ -19,6 +22,7 @@ ENDPOINT = "/mcp"
 MAX_BODY_BYTES = 1_048_576
 DRAIN_LIMIT = 4 * MAX_BODY_BYTES
 REQUEST_TIMEOUT = 10
+SHUTDOWN_WAIT = 120
 PARSE_ERROR = -32700
 
 _PARSE_ERROR_REPLY = {"jsonrpc": "2.0", "id": None,
@@ -31,6 +35,27 @@ def _log(message: str) -> None:
 
 def _build_server(config: Any, actor: str, can_write: bool) -> McpServer:
     return McpServer(build_tools(Workspace(config, actor, can_write)), SERVER_INSTRUCTIONS)
+
+
+@contextlib.contextmanager
+def _sigterm_as_interrupt():
+    """Turn SIGTERM into KeyboardInterrupt so an in-flight write unwinds, restores and unlocks.
+
+    Python's default SIGTERM action ends the process without running any `finally` block.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def interrupt(signum, frame):
+        raise KeyboardInterrupt
+
+    previous = signal.signal(signal.SIGTERM, interrupt)
+    try:
+        yield
+    finally:
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
 
 
 def _decode(raw: bytes) -> Tuple[bool, Any]:
@@ -53,16 +78,19 @@ def serve_stdio(config: Any, actor: str, read_only: bool, stdin=sys.stdin, stdou
     if hasattr(stdin, "reconfigure"):
         stdin.reconfigure(encoding="utf-8", errors="replace")
     try:
-        for line in stdin:
-            if not line.strip():
-                continue
-            ok, message = _decode(line.encode("utf-8", "replace"))
-            reply = server.handle(message) if ok else _PARSE_ERROR_REPLY
-            if reply is not None:
-                stdout.write(json.dumps(reply, sort_keys=True) + "\n")
-                stdout.flush()
+        with _sigterm_as_interrupt():
+            for line in stdin:
+                if not line.strip():
+                    continue
+                ok, message = _decode(line.encode("utf-8", "replace"))
+                reply = server.handle(message) if ok else _PARSE_ERROR_REPLY
+                if reply is not None:
+                    stdout.write(json.dumps(reply, sort_keys=True) + "\n")
+                    stdout.flush()
     except BrokenPipeError:
         pass
+    except KeyboardInterrupt:
+        _log("interrupted, shutting down")
     return 0
 
 
@@ -132,6 +160,13 @@ class _Handler(BaseHTTPRequestHandler):
         return 200, json.dumps(reply, sort_keys=True).encode("utf-8"), []
 
     def _handle(self) -> None:
+        self.server.request_started()
+        try:
+            self._serve_request()
+        finally:
+            self.server.request_finished()
+
+    def _serve_request(self) -> None:
         try:
             status, body, headers = self._respond()
         except Exception as exc:
@@ -155,6 +190,24 @@ class _Handler(BaseHTTPRequestHandler):
 
 class _Server(ThreadingHTTPServer):
     daemon_threads = True
+
+    def __init__(self, *args: Any, **kwargs: Any):
+        super().__init__(*args, **kwargs)
+        self._idle = threading.Condition()
+        self._active = 0
+
+    def request_started(self) -> None:
+        with self._idle:
+            self._active += 1
+
+    def request_finished(self) -> None:
+        with self._idle:
+            self._active -= 1
+            self._idle.notify_all()
+
+    def wait_idle(self, timeout: float) -> bool:
+        with self._idle:
+            return self._idle.wait_for(lambda: self._active == 0, timeout)
 
 
 class _Server6(_Server):
@@ -209,9 +262,13 @@ def serve_http(config: Any, host: str, port: int, allowed_origins: List[str]) ->
         return 2
     _log("listening on http://%s:%d%s" % (host, server.server_address[1], ENDPOINT))
     try:
-        server.serve_forever()
+        with _sigterm_as_interrupt():
+            server.serve_forever()
     except KeyboardInterrupt:
-        pass
+        _log("interrupted, shutting down")
     finally:
         server.server_close()
+    # Handler threads are daemons: let requests already being served, such as a write, finish first.
+    if not server.wait_idle(SHUTDOWN_WAIT):
+        _log("requests were still running after %d seconds" % SHUTDOWN_WAIT)
     return 0

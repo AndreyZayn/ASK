@@ -113,13 +113,56 @@ def _lock_path(ws):
     return ws / ASK_DIR / LOCK_NAME
 
 
+def _lock_owner_is_gone(path):
+    """True only when the lock records a pid that no longer exists on this machine."""
+    try:
+        pid = json.loads(path.read_text(encoding="utf-8")).get("pid")
+    except (OSError, ValueError, AttributeError):
+        return False
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 or pid == os.getpid():
+        return False
+    if os.name == "nt":
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def _reclaim_stale_lock(path):
+    # Rename first: of several processes that find the same stale lock only one wins the
+    # rename, so none of them can delete a lock another process has just taken.
+    claimed = path.with_name("%s.stale-%s" % (path.name, secrets.token_hex(4)))
+    try:
+        os.rename(str(path), str(claimed))
+    except OSError:
+        return
+    if _lock_owner_is_gone(claimed):
+        claimed.unlink()
+        return
+    try:
+        os.link(str(claimed), str(path))
+    except OSError:
+        pass
+    claimed.unlink()
+
+
 def _acquire_lock(ws):
     _ask_dir(ws)
     path = _lock_path(ws)
-    try:
-        fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    except FileExistsError:
-        raise GitError("another ASK git/backup operation is in progress")
+    for _ in range(2):
+        try:
+            fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except FileExistsError:
+            if not _lock_owner_is_gone(path):
+                raise GitError("another ASK git/backup operation is in progress (lock file: %s)" % path)
+            _reclaim_stale_lock(path)
+    else:
+        raise GitError("another ASK git/backup operation is in progress (lock file: %s)" % path)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(json.dumps({"pid": os.getpid(), "time": time.time()}))
     return path
