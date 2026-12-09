@@ -61,7 +61,7 @@ def _git(ws, *args, check=True):
     try:
         proc = subprocess.run(
             ["git", *args], cwd=str(ws), text=True,
-            capture_output=True, env=_git_env(),
+            capture_output=True, env=_git_env(), stdin=subprocess.DEVNULL,
             timeout=NETWORK_TIMEOUT if args and args[0] in ("push", "fetch") else GIT_TIMEOUT)
     except FileNotFoundError:
         raise GitError("git is not installed")
@@ -564,7 +564,7 @@ def _gh(*args):
     try:
         proc = subprocess.run(
             ["gh", *args], text=True, capture_output=True,
-            env=_git_env(), timeout=NETWORK_TIMEOUT)
+            env=_git_env(), stdin=subprocess.DEVNULL, timeout=NETWORK_TIMEOUT)
     except FileNotFoundError:
         raise GitError("gh CLI is not installed; cannot verify remote privacy")
     except subprocess.TimeoutExpired:

@@ -28,7 +28,8 @@ def _save(path, value):
 
 
 def _git(ws, *args):
-    return subprocess.run(['git', *args], cwd=str(ws), capture_output=True, text=True, timeout=30)
+    return subprocess.run(['git', *args], cwd=str(ws), capture_output=True, text=True, timeout=30,
+                          stdin=subprocess.DEVNULL)
 
 
 def _context(api, config):

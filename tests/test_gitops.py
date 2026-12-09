@@ -11,7 +11,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from asklib import gitops  # noqa: E402
+from asklib import gitops, v1, validation  # noqa: E402
 
 
 def git(*args, cwd, env=None):
@@ -484,6 +484,16 @@ class GitopsTests(unittest.TestCase):
                     gitops._acquire_lock(self.ws)
                 self.assertIn(str(lock), str(caught.exception))
                 self.assertEqual(lock.read_text(encoding="utf-8"), content)
+
+    def test_git_and_gh_subprocesses_never_read_the_callers_stdin(self):
+        # The stdio MCP server's stdin carries JSON-RPC; a child that inherits it would swallow requests.
+        done = subprocess.CompletedProcess([], 0, "", "")
+        calls = (lambda: gitops._git(self.ws, "status"), lambda: gitops._gh("--version"),
+                 lambda: validation._git_run(["status"], self.ws), lambda: v1._git(self.ws, "status"))
+        for call in calls:
+            with mock.patch("subprocess.run", return_value=done) as run:
+                call()
+            self.assertIs(run.call_args.kwargs.get("stdin"), subprocess.DEVNULL)
 
     def test_runtime_symlink_is_never_written(self):
         gitops.initialize(self.ws)
