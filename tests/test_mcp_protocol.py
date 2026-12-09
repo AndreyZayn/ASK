@@ -117,7 +117,8 @@ class McpProtocolTests(unittest.TestCase):
         def boom(arguments):
             raise RuntimeError("secret /private/path")
 
-        response = make_server(boom).handle(request("tools/call", {"name": "ask_echo"}))
+        with contextlib.redirect_stderr(io.StringIO()):
+            response = make_server(boom).handle(request("tools/call", {"name": "ask_echo"}))
         self.assertEqual(response["error"]["code"], -32603)
         self.assertNotIn("secret", json.dumps(response))
         self.assertNotIn("Traceback", json.dumps(response))
