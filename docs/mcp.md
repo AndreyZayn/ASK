@@ -22,7 +22,7 @@ All changes in one call are validated together, as one staged snapshot. They are
 
 ## Local use over stdio
 
-A local agent starts the server as a child process. The process is trusted, so stdio uses no token. Give each agent its own `--actor` name (letters, digits, `_`, `.`, `-`; up to 64 characters). Add `--read-only` to hide `ask_write`.
+A local agent starts the server as a child process. The process is trusted, so stdio uses no token. Give each agent its own `--actor` name (letters, digits, `_`, `.`, `-`; up to 64 characters). Add `--read-only` to hide `ask_write`. It only hides the tool for this process. It does not change `access.write`, so it neither grants nor removes write scope (see Scope under [Security model](#security-model)).
 
 **Claude Code**
 
@@ -63,7 +63,7 @@ Use HTTP when the agent runs on another machine, or when several agents share on
 python3 ~/ASK/system/scripts/ask.py mcp token add --config ~/ASK --actor agent-name
 ```
 
-The command prints the token once. Copy it into the agent's secret store now: only its SHA-256 is kept, and it cannot be recovered. Add `--read-only` for an agent that may read but not write. List tokens with `mcp token list --config ~/ASK`. Remove one with `mcp token revoke --config ~/ASK --id t_xxxxxxxx`. Revocation takes effect on the next request, with no restart. Run one token command at a time.
+The command prints the token once. Copy it into the agent's secret store now: only its SHA-256 is kept, and it cannot be recovered. Add `--read-only` for an agent that may read but not write. A read-write token is not enough to write: it also needs a writable `access.write` (see Scope under [Security model](#security-model)). List tokens with `mcp token list --config ~/ASK`. Remove one with `mcp token revoke --config ~/ASK --id t_xxxxxxxx`. Revocation takes effect on the next request, with no restart. Run one token command at a time.
 
 ### 2. Start the server
 
@@ -135,7 +135,7 @@ The server speaks plain HTTP, and the bearer token travels in every request. Nev
 - **Tokens.** HTTP always requires a bearer token, even on loopback. Each token names one actor and is either read-write or read-only. Only SHA-256 digests are stored, in `.ask/mcp-tokens.json` (mode 0600, ignored by Git). A missing or wrong token gets 401. A damaged token store authenticates nobody.
 - **Origin.** A request that carries an `Origin` header the server was not told to allow gets 403. Non-browser agents send no Origin and are unaffected. This blocks a web page in your browser from calling a local server.
 - **Limits.** Only `POST /mcp` is served. Request bodies over 1 MiB get 413.
-- **Scope.** Reads cover `.md` notes inside the workspace's `access.read` paths. Writes cover `.md` notes inside `access.write`. Unlike an agent that reads files directly, an MCP client cannot go beyond these declarations. Hidden files, symlinked path components and anything outside the vault are refused before any file is touched.
+- **Scope.** Reads cover `.md` notes inside the workspace's `access.read` paths. Writes cover `.md` notes inside `access.write`. A workspace set up with `setup --read-only`, a restored clone (setup defaults it to read-only), or one created with `init` has an empty `access.write`. An actor or token that can write still gets the `ask_write` tool there, but every change fails with `path is outside the writable area`. A normal `setup` (without `--read-only`) allows writes in `Projects`, `People`, `Personal`, `Tasks`, `Memory`, `date.md`, `goals.md`, `INDEX.md` and `Agents/capabilities`. A standard workspace has no `ask.json`: it derives `access.write` from the `ask.readOnly` setting in the workspace's local Git config (`true` gives an empty list). An older installation that has an `ask.json` keeps `access.write` there. Changing either needs owner direction, as [architecture.md](architecture.md) describes. Unlike an agent that reads files directly, an MCP client cannot go beyond these declarations. Hidden files, symlinked path components and anything outside the vault are refused before any file is touched.
 - **Protected paths.** Policy notes are never writable over MCP: `agents.md`, `knowledge-map.md`, the schema, tag, taxonomy, ontology and continuity notes at the vault root, `Agents/roster.md`, `Agents/ontology.md`, everything under `Agents/rules/`, and the workspace files. The match ignores case. Change these yourself.
 - **Validator gate.** Every write is checked as a staged snapshot with the same validator as the Git pre-commit hook. If it reports any error, every touched file is restored to its exact previous bytes, new files are removed, deleted files come back, and the agent receives the findings.
 - **Audit trail.** Each commit message ends with `ASK-Actor: <actor>`. `git log` shows which agent changed what, and Git history keeps deleted notes recoverable.
