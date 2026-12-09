@@ -21,6 +21,7 @@
     "scripts/asklib/gitops.py",
     "scripts/asklib/knowledge_tools.py",
     "scripts/asklib/mcp_protocol.py",
+    "scripts/asklib/mcp_server.py",
     "scripts/asklib/mcp_tokens.py",
     "scripts/asklib/onboarding.py",
     "scripts/asklib/path_schema.py",
