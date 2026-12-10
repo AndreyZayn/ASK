@@ -339,6 +339,61 @@ class McpWriteTests(unittest.TestCase):
         self.assertIs(result['committed'], True)
         self.assertEqual(self.status(), '')
 
+    def test_interrupt_while_git_commit_finishes_keeps_the_landed_commit(self):
+        real_git = gitops._git
+        head = self.head()
+
+        def commit_then_interrupt(ws, *args, **kwargs):
+            proc = real_git(ws, *args, **kwargs)
+            if args and args[0] == 'commit':
+                raise KeyboardInterrupt
+            return proc
+
+        with mock.patch.object(gitops, '_git', commit_then_interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                kt.write(self.w, self.add_solo(), 'Add solo')
+        self.assertNotEqual(self.head(), head)
+        self.assertTrue(git(self.ws, 'log', '-1', '--format=%B').startswith('Add solo\n\nASK-Actor'))
+        self.assertEqual(self.sha_of('Projects/solo.md'), kt.content_sha(note('Solo').encode('utf-8')))
+        self.assertIn('Projects/solo', (self.vault / 'Projects/INDEX.md').read_text(encoding='utf-8'))
+        self.assertEqual(self.status(), '')
+        self.assertFalse((self.ws / '.ask' / 'gitops.lock').exists())
+
+    def test_commit_error_after_the_commit_landed_reports_it_committed(self):
+        real_git = gitops._git
+
+        def commit_then_time_out(ws, *args, **kwargs):
+            proc = real_git(ws, *args, **kwargs)
+            if args and args[0] == 'commit':
+                raise gitops.GitError('git commit timed out')
+            return proc
+
+        with mock.patch.object(gitops, '_git', commit_then_time_out):
+            result = kt.write(self.w, self.add_solo(), 'Add solo')
+        self.assertIs(result['committed'], True)
+        self.assertEqual(result['commit'], self.head())
+        self.assertIs(result['backup_pending'], True)
+        self.assertEqual(result['reason'], 'commit-interrupted')
+        self.assertEqual(self.status(), '')
+
+    def test_interrupt_before_git_commit_finishes_still_restores(self):
+        real_git = gitops._git
+        head = self.head()
+        contents = {name: data for name, (data, _) in self.snapshot().items()}
+
+        def interrupt_instead_of_commit(ws, *args, **kwargs):
+            if args and args[0] == 'commit':
+                raise KeyboardInterrupt
+            return real_git(ws, *args, **kwargs)
+
+        with mock.patch.object(gitops, '_git', interrupt_instead_of_commit):
+            with self.assertRaises(KeyboardInterrupt):
+                kt.write(self.w, self.add_solo(), 'Add solo')
+        self.assertEqual(self.head(), head)
+        self.assertEqual({name: data for name, (data, _) in self.snapshot().items()}, contents)
+        self.assertEqual((self.status(), self.staged()), ('', ''))
+        self.assertFalse((self.ws / '.ask' / 'gitops.lock').exists())
+
     def test_disk_error_reports_nothing_written_and_leaves_no_trace(self):
         before = (self.head(), self.snapshot(), self.status())
         with mock.patch.object(gitops, '_write_atomic', side_effect=OSError(28, 'No space left on device')):

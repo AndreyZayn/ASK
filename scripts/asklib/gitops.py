@@ -924,6 +924,22 @@ def apply_and_checkpoint(workspace, changes, message, validator, actor):
         _release_lock(ws)
 
 
+def _landed_commit(ws, tree, head_before):
+    """Return HEAD when it is the commit of `tree` made directly on `head_before`, else None."""
+    try:
+        head = _head(ws)
+        if head is None or head == head_before:
+            return None
+        if _git(ws, "rev-parse", "HEAD^{tree}").stdout.strip() != tree:
+            return None
+        parent = _git(ws, "rev-parse", "--verify", "-q", "HEAD^", check=False)
+        if (parent.stdout.strip() if parent.returncode == 0 else None) != head_before:
+            return None
+        return head
+    except GitError:
+        return None
+
+
 def _must_stage(ws, plan):
     """Paths whose new bytes differ from what the index holds, so `git add` has to stage them.
 
@@ -988,8 +1004,21 @@ def _checkpoint_locked(ws, rels, message, validator, must_stage=()):
                     _git(ws, "rm", "--cached", "-q", "--ignore-unmatch",
                          "--", *indexed)
             raise GitError("validator rejected staged snapshot: %s" % e)
-        _git(ws, "commit", "-m", message.strip())
-        sha = _git(ws, "rev-parse", "HEAD").stdout.strip()
+        tree = _git(ws, "write-tree").stdout.strip()
+        head_before = _head(ws)
+        try:
+            _git(ws, "commit", "-m", message.strip())
+            sha = _git(ws, "rev-parse", "HEAD").stdout.strip()
+        except BaseException as e:
+            # An interrupt can arrive after git finished the commit; callers must not roll that back.
+            sha = _landed_commit(ws, tree, head_before)
+            if sha is None:
+                raise
+            if not isinstance(e, Exception):
+                e.ask_committed = True
+                raise
+            return {"committed": True, "commit": sha, "pushed": False,
+                    "backup_pending": True, "reason": "commit-interrupted"}
         try:
             res = _push(ws)
         except GitError as e:
