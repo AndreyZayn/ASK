@@ -814,11 +814,35 @@ def _unstage(ws, rels, has_head):
         _git(ws, "rm", "--cached", "-q", "--ignore-unmatch", "--", *rels, check=False)
 
 
-def _restore(ws, rels, snapshots, created_dirs):
-    failed = []
+CHANGED_DURING_WRITE = "changed on disk during the write"
+_UNREADABLE = object()
+
+
+def _bytes_on_disk(path):
+    """The file's bytes, None when absent, or a sentinel that equals nothing when it is not a plain file."""
+    try:
+        if path.is_symlink() or path.is_dir():
+            return _UNREADABLE
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return _UNREADABLE
+
+
+def _restore(ws, rels, snapshots, created_dirs, expected):
+    """Put each file back to its snapshot unless someone else changed it since ASK last wrote it.
+
+    A file whose bytes differ from `expected` holds an edit made outside ASK (an editor open on the
+    vault, say); restoring over it would destroy that edit, so it stays and is reported.
+    """
+    failed, skipped = [], []
     for rel in rels:
         data, mode = snapshots[rel]
         path = ws / rel
+        if _bytes_on_disk(path) != expected[rel]:
+            skipped.append({"path": rel, "reason": CHANGED_DURING_WRITE})
+            continue
         try:
             if data is None:
                 if path.exists() or path.is_symlink():
@@ -832,7 +856,7 @@ def _restore(ws, rels, snapshots, created_dirs):
             directory.rmdir()
         except OSError:
             pass
-    return failed
+    return failed, skipped
 
 
 def apply_and_checkpoint(workspace, changes, message, validator, actor):
@@ -841,6 +865,8 @@ def apply_and_checkpoint(workspace, changes, message, validator, actor):
     Each change is {"rel", "content" (bytes, or None to delete), "base_sha"}.
     Everything happens under one lock. If anything fails before the commit,
     every touched file returns to its exact prior bytes and nothing stays staged.
+    The one exception is a file someone else edited after ASK wrote it: it keeps those bytes, is
+    unstaged, and the raised error carries `not_restored` ([{"path", "reason"}]).
     """
     ws = _ensure_root(workspace)
     if not isinstance(changes, (list, tuple)) or not changes:
@@ -886,11 +912,13 @@ def apply_and_checkpoint(workspace, changes, message, validator, actor):
             snapshots[rel] = (data, path.stat().st_mode & 0o777 if data is not None else None)
         head_before = _head(ws)
         created_dirs = []
+        expected = {rel: snapshots[rel][0] for rel in rels}
         try:
             for rel, content, _ in plan:
                 path = ws / rel
                 if content is None:
                     path.unlink()
+                    expected[rel] = None
                     continue
                 missing = []
                 parent = path.parent
@@ -900,6 +928,7 @@ def apply_and_checkpoint(workspace, changes, message, validator, actor):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 created_dirs.extend(missing)
                 _write_atomic(path, content, snapshots[rel][1])
+                expected[rel] = content
             return _checkpoint_locked(
                 ws, rels, message.strip() + "\n\nASK-Actor: " + actor.strip(), validator,
                 _must_stage(ws, plan))
@@ -910,15 +939,20 @@ def apply_and_checkpoint(workspace, changes, message, validator, actor):
         except BaseException as exc:
             if getattr(exc, "ask_committed", False):
                 raise
+            failed, skipped = [], []
             try:
-                failed = _restore(ws, rels, snapshots, created_dirs)
+                failed, skipped = _restore(ws, rels, snapshots, created_dirs, expected)
             finally:
                 try:
                     _unstage(ws, rels, head_before is not None)
                 except GitError:
                     pass
             if failed:
-                raise GitError("could not restore %s after: %s" % (", ".join(failed), exc))
+                error = GitError("could not restore %s after: %s" % (", ".join(failed), exc))
+                error.not_restored = skipped
+                raise error
+            if skipped:
+                exc.not_restored = skipped
             raise
     finally:
         _release_lock(ws)

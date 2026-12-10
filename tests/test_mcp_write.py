@@ -556,6 +556,88 @@ class McpWriteTests(unittest.TestCase):
         self.assertEqual((self.vault / 'Projects/a.md').read_bytes(), original)
         self.assertEqual(self.staged(), '')
 
+    def test_restore_keeps_a_note_the_owner_edited_during_the_write(self):
+        original = (self.vault / 'Projects/a.md').read_bytes()
+        human = note('Alpha', 'Typed in Obsidian meanwhile.').encode('utf-8')
+        head = self.head()
+
+        def validator_while_owner_edits(api, cp, staged=True):
+            (self.vault / 'Projects/a.md').write_bytes(human)
+            raise askapi.AskError('boom')
+
+        with mock.patch.object(kt.v1, '_assert_valid', validator_while_owner_edits):
+            with self.assertRaises(ToolError) as caught:
+                kt.write(self.w, [
+                    {'path': 'Projects/a.md', 'content': note('Alpha', 'Edited.'), 'base_sha': kt.content_sha(original)},
+                    {'path': 'Projects/new.md', 'content': note('New'), 'base_sha': None},
+                ], 'Edit')
+        self.assertEqual((self.vault / 'Projects/a.md').read_bytes(), human)
+        self.assertFalse((self.vault / 'Projects/new.md').exists())
+        self.assertEqual(caught.exception.details['not_restored'],
+                         [{'path': 'Projects/a.md', 'reason': 'changed on disk during the write'}])
+        self.assertEqual(caught.exception.details['findings'], 'boom')
+        self.assertIn('Projects/a.md', caught.exception.message)
+        self.assertNotIn('nothing was written', caught.exception.message)
+        self.assertEqual(self.staged(), '')
+        self.assertEqual(self.head(), head)
+        self.assertEqual(git(self.ws, 'diff', '--name-only').strip(), 'Knowledge Base/Projects/a.md')
+
+    def test_restore_keeps_a_note_the_owner_recreated_after_a_delete(self):
+        original = (self.vault / 'Projects/a.md').read_bytes()
+        human = note('Alpha', 'Back from the owner.').encode('utf-8')
+
+        def validator_while_owner_edits(api, cp, staged=True):
+            (self.vault / 'Projects/a.md').write_bytes(human)
+            raise askapi.AskError('boom')
+
+        with mock.patch.object(kt.v1, '_assert_valid', validator_while_owner_edits):
+            with self.assertRaises(ToolError) as caught:
+                kt.write(self.w, [{'path': 'Projects/a.md', 'delete': True, 'base_sha': kt.content_sha(original)}], 'Drop')
+        self.assertEqual((self.vault / 'Projects/a.md').read_bytes(), human)
+        self.assertEqual([item['path'] for item in caught.exception.details['not_restored']], ['Projects/a.md'])
+        self.assertEqual(self.staged(), '')
+
+    def test_restore_keeps_an_owner_edit_after_an_interrupt_and_names_it(self):
+        original = (self.vault / 'Projects/a.md').read_bytes()
+        human = b'owner text\n'
+
+        def interrupted_while_owner_edits(ws, *args, **kwargs):
+            raise_after = args and args[0] == 'diff'
+            if raise_after:
+                (self.vault / 'Projects/a.md').write_bytes(human)
+                raise KeyboardInterrupt
+            return real_git(ws, *args, **kwargs)
+
+        real_git = gitops._git
+        with mock.patch.object(gitops, '_git', interrupted_while_owner_edits):
+            with self.assertRaises(KeyboardInterrupt) as caught:
+                gitops.apply_and_checkpoint(
+                    self.ws, [{'rel': 'Knowledge Base/Projects/a.md', 'content': b'ASK text\n',
+                               'base_sha': kt.content_sha(original)}], 'Edit', lambda: None, 'tester')
+        self.assertEqual((self.vault / 'Projects/a.md').read_bytes(), human)
+        self.assertEqual(caught.exception.not_restored,
+                         [{'path': 'Knowledge Base/Projects/a.md', 'reason': 'changed on disk during the write'}])
+        self.assertEqual(self.staged(), '')
+        self.assertFalse((self.ws / '.ask' / 'gitops.lock').exists())
+
+    def test_untouched_files_are_still_restored_beside_an_owner_edit(self):
+        original = (self.vault / 'Projects/a.md').read_bytes()
+        index = (self.vault / 'Projects/INDEX.md').read_bytes()
+        human = note('Index', 'owner').encode('utf-8')
+
+        def validator_while_owner_edits(api, cp, staged=True):
+            (self.vault / 'Projects/INDEX.md').write_bytes(human)
+            raise askapi.AskError('boom')
+
+        with mock.patch.object(kt.v1, '_assert_valid', validator_while_owner_edits):
+            with self.assertRaises(ToolError):
+                kt.write(self.w, [
+                    {'path': 'Projects/a.md', 'content': note('Alpha', 'Edited.'), 'base_sha': kt.content_sha(original)},
+                    {'path': 'Projects/INDEX.md', 'content': index_text(), 'base_sha': kt.content_sha(index)},
+                ], 'Edit')
+        self.assertEqual((self.vault / 'Projects/a.md').read_bytes(), original)
+        self.assertEqual((self.vault / 'Projects/INDEX.md').read_bytes(), human)
+
     def test_interrupt_after_the_commit_keeps_the_committed_files(self):
         with mock.patch.object(gitops, '_push', side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):

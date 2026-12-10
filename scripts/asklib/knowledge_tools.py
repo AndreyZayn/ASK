@@ -245,6 +245,18 @@ def _parse_change(w: Workspace, index: int, change: Any) -> Dict[str, Any]:
     return {"path": rel, "ws_rel": (target.relative_to(w.ws)).as_posix(), "content": data, "base_sha": base}
 
 
+def _not_restored(exc: BaseException, prefix: str) -> List[Dict[str, str]]:
+    """Files a rejected write left alone because they changed on disk while it ran, as vault-relative paths."""
+    return [{"path": item["path"].replace(prefix, "", 1), "reason": item["reason"]}
+            for item in getattr(exc, "not_restored", None) or []]
+
+
+def _kept_note(kept: List[Dict[str, str]]) -> str:
+    if not kept:
+        return ""
+    return " Left as they are on disk (%s): %s" % (kept[0]["reason"], ", ".join(item["path"] for item in kept))
+
+
 def write(w: Workspace, changes: Any, message: Any) -> Dict[str, Any]:
     if not w.can_write:
         raise ToolError("this actor has no write access")
@@ -268,17 +280,24 @@ def write(w: Workspace, changes: Any, message: Any) -> Dict[str, Any]:
                 w.ws, gitops_changes, message, lambda: v1._assert_valid(w.api, w.cp, staged=True), w.actor)
     except (gitops.GitError, w.api.AskError) as exc:
         text = str(exc).replace(prefix, "")
+        kept = _not_restored(exc, prefix)
         if text.startswith("conflict: "):
             raise ToolError(text)
         marker = "validator rejected staged snapshot: "
         if marker in text:
             findings = text.split(marker, 1)[1]
-            raise ToolError("validation failed, nothing was written: " + findings, {"findings": findings})
-        raise ToolError(text)
+            details = {"findings": findings}
+            if kept:
+                details["not_restored"] = kept
+            raise ToolError(("validation failed, the change was rejected: " if kept
+                             else "validation failed, nothing was written: ") + findings + _kept_note(kept), details)
+        raise ToolError(text + _kept_note(kept), {"not_restored": kept} if kept else None)
     except OSError as exc:
         if getattr(exc, "ask_committed", False):
             raise ToolError("the change was committed, then this failed: %s" % exc)
-        raise ToolError("write failed, nothing was written: %s" % (exc.strerror or exc))
+        kept = _not_restored(exc, prefix)
+        raise ToolError(("write failed, the change was rejected: " if kept else "write failed, nothing was written: ")
+                        + str(exc.strerror or exc) + _kept_note(kept), {"not_restored": kept} if kept else None)
     out = {"committed": result["committed"], "commit": result.get("commit"),
            "pushed": result["pushed"], "backup_pending": result["backup_pending"], "paths": paths}
     if result.get("reason"):

@@ -89,8 +89,10 @@ def serve_stdio(config: Any, actor: str, read_only: bool, stdin=sys.stdin, stdou
                     stdout.flush()
     except BrokenPipeError:
         pass
-    except KeyboardInterrupt:
+    except KeyboardInterrupt as exc:
         _log("interrupted, shutting down")
+        for item in getattr(exc, "not_restored", None) or []:
+            _log("left as is, %s: %s" % (item["reason"], item["path"]))
     return 0
 
 
