@@ -93,20 +93,22 @@ def _lock_left_behind(lock, had_lock):
     return " (git left %s behind: make sure no git process is running, then remove it)" % lock
 
 
-def _git(ws, *args, check=True):
+def _git(ws, *args, check=True, input=None):
+    """Run git in `ws`. `input` (bytes) is piped to stdin and switches stdout and stderr to bytes too."""
     # Note names such as `a[1].md` or `*.md` are file names here, never patterns.
     argv = ["git", "--literal-pathspecs", *args]
     lock = _index_lock(ws)
     had_lock = lock.exists()
+    binary = input is not None
     try:
         proc = subprocess.Popen(
-            argv, cwd=str(ws), text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env=_git_env(), stdin=subprocess.DEVNULL)
+            argv, cwd=str(ws), text=not binary, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=_git_env(), stdin=subprocess.PIPE if binary else subprocess.DEVNULL)
     except FileNotFoundError:
         raise GitError("git is not installed")
     try:
         out, err = proc.communicate(
-            timeout=NETWORK_TIMEOUT if args and args[0] in ("push", "fetch") else GIT_TIMEOUT)
+            input=input, timeout=NETWORK_TIMEOUT if args and args[0] in ("push", "fetch") else GIT_TIMEOUT)
     except subprocess.TimeoutExpired:
         _stop_git(proc)
         raise GitError("git %s timed out%s" % (args[0], _lock_left_behind(lock, had_lock)))
@@ -118,8 +120,11 @@ def _git(ws, *args, check=True):
         raise
     result = subprocess.CompletedProcess(argv, proc.returncode, out, err)
     if check and result.returncode != 0:
+        detail = err or out
+        if binary:
+            detail = detail.decode("utf-8", "replace")
         raise GitError("git %s failed: %s%s" % (
-            " ".join(args), (err or out).strip(), _lock_left_behind(lock, had_lock)))
+            " ".join(args), detail.strip(), _lock_left_behind(lock, had_lock)))
     return result
 
 
@@ -1052,9 +1057,20 @@ def _must_stage(ws, plan):
         if content is None:
             if current is not None:
                 must.add(rel)
-        elif current != blob_sha(content):
+        elif current is None or current != _stored_blob_sha(ws, rel, content):
             must.add(rel)
     return must
+
+
+def _stored_blob_sha(ws, rel, content):
+    """The blob sha git would store for `content` at `rel`, after line-ending and clean filters.
+
+    `git add` stores the filtered bytes, so comparing the raw bytes with the index would call an
+    unchanged note changed under core.autocrlf or a clean filter.
+    """
+    proc = _git(ws, "hash-object", "--path", rel, "--stdin", input=content, check=False)
+    sha = proc.stdout.decode("ascii", "replace").strip()
+    return sha if proc.returncode == 0 and re.fullmatch(r"[0-9a-f]{40,64}", sha) else blob_sha(content)
 
 
 def _checkpoint_locked(ws, rels, message, validator, must_stage=()):

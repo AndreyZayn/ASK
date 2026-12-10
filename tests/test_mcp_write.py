@@ -539,6 +539,45 @@ class McpWriteTests(unittest.TestCase):
         self.assertEqual(self.head(), before)
         self.assertEqual(self.status(), '')
 
+    def test_autocrlf_rewrite_of_identical_content_commits_nothing(self):
+        git(self.ws, 'config', 'core.autocrlf', 'true')
+        crlf = note('Alpha', 'Alpha body.\nSecond line.').replace('\n', '\r\n')
+        (self.vault / 'Projects/a.md').write_bytes(crlf.encode('utf-8'))
+        git(self.ws, 'add', '-A')
+        git(self.ws, '-c', 'core.hooksPath=/dev/null', 'commit', '-q', '-m', 'CRLF note')
+        self.assertEqual(self.status(), '')
+        head = self.head()
+        result = kt.write(self.w, [{'path': 'Projects/a.md', 'content': crlf, 'base_sha': self.sha_of('Projects/a.md')}], 'Same')
+        self.assertIs(result['committed'], False)
+        self.assertEqual(result['reason'], 'no-changes')
+        self.assertEqual(self.head(), head)
+        self.assertEqual((self.status(), self.staged()), ('', ''))
+
+    def test_autocrlf_still_commits_a_real_change(self):
+        git(self.ws, 'config', 'core.autocrlf', 'true')
+        crlf = note('Alpha', 'Alpha with CRLF.').replace('\n', '\r\n')
+        (self.vault / 'Projects/a.md').write_bytes(crlf.encode('utf-8'))
+        git(self.ws, 'add', '-A')
+        git(self.ws, '-c', 'core.hooksPath=/dev/null', 'commit', '-q', '-m', 'CRLF note')
+        edited = note('Alpha', 'Edited.').replace('\n', '\r\n')
+        result = kt.write(self.w, [{'path': 'Projects/a.md', 'content': edited, 'base_sha': self.sha_of('Projects/a.md')}], 'Edit')
+        self.assertIs(result['committed'], True)
+        self.assertEqual(self.status(), '')
+
+    @unittest.skipIf(os.name == 'nt', 'needs a POSIX shell filter')
+    def test_clean_filter_that_normalises_content_makes_a_rewrite_a_no_op(self):
+        git(self.ws, 'config', 'filter.trim.clean', "sed 's/[ ]*$//'")
+        (self.ws / '.gitattributes').write_text('*.md filter=trim\n')
+        git(self.ws, 'add', '-A')
+        git(self.ws, '-c', 'core.hooksPath=/dev/null', 'commit', '-q', '-m', 'Filter')
+        head = self.head()
+        padded = note('Alpha', 'Alpha body.   ')
+        result = kt.write(self.w, [{'path': 'Projects/a.md', 'content': padded, 'base_sha': self.sha_of('Projects/a.md')}], 'Pad')
+        self.assertIs(result['committed'], False)
+        self.assertEqual(result['reason'], 'no-changes')
+        self.assertEqual(self.head(), head)
+        self.assertEqual(self.staged(), '')
+
     def test_writing_head_bytes_over_a_locally_edited_note_commits_nothing(self):
         head_bytes = (self.vault / 'Projects/a.md').read_bytes()
         self.put('Projects/a.md', note('Alpha', 'Local edit.'))
