@@ -473,6 +473,17 @@ class McpWriteTests(unittest.TestCase):
         self.assertTrue(caught.exception.message.startswith('conflict: '))
         self.assert_untouched(*before)
 
+    def test_deleting_an_untracked_note_is_refused_and_the_file_kept(self):
+        loose = self.put('Projects/loose.md', note('Loose', 'Never committed.'))
+        content = loose.read_bytes()
+        before = (self.head(), self.snapshot(), self.status())
+        with self.assertRaises(ToolError) as caught:
+            kt.write(self.w, [{'path': 'Projects/loose.md', 'delete': True, 'base_sha': kt.content_sha(content)}], 'Drop')
+        self.assertEqual(caught.exception.message,
+                         'Projects/loose.md is not tracked by git; nothing to delete over MCP')
+        self.assertEqual(loose.read_bytes(), content)
+        self.assert_untouched(*before)
+
     def test_delete_missing_note_conflicts(self):
         with self.assertRaises(ToolError) as caught:
             kt.write(self.w, [{'path': 'Projects/none.md', 'delete': True, 'base_sha': '0' * 40}], 'Delete')

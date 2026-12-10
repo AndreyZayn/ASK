@@ -959,6 +959,11 @@ def apply_and_checkpoint(workspace, changes, message, validator, actor):
                 raise GitError("conflict: %s expected %s found %s"
                                % (rel, base or "absent", current or "absent"))
             snapshots[rel] = (data, path.stat().st_mode & 0o777 if data is not None else None)
+        indexed = _index_blobs(ws)
+        for rel, content, _ in plan:
+            if content is None and unicodedata.normalize("NFC", rel) not in indexed:
+                # Nothing in git would hold the note afterwards, so the delete could not be undone.
+                raise GitError("%s is not tracked by git; nothing to delete over MCP" % rel)
         head_before = _head(ws)
         created_dirs = []
         expected = {rel: snapshots[rel][0] for rel in rels}
@@ -1023,6 +1028,16 @@ def _landed_commit(ws, tree, head_before):
         return None
 
 
+def _index_blobs(ws):
+    """Blob sha of every path in the index, keyed by NFC-normalised name."""
+    indexed = {}
+    for entry in _git(ws, "ls-files", "-s", "-z").stdout.split("\0"):
+        meta, _, path = entry.partition("\t")
+        if path:
+            indexed[unicodedata.normalize("NFC", path)] = meta.split()[1]
+    return indexed
+
+
 def _must_stage(ws, plan):
     """Paths whose new bytes differ from what the index holds, so `git add` has to stage them.
 
@@ -1030,11 +1045,7 @@ def _must_stage(ws, plan):
     written back to its committed bytes changes nothing to stage. A path spelled with the wrong
     case has no index entry, so it always counts as needing staging.
     """
-    indexed = {}
-    for entry in _git(ws, "ls-files", "-s", "-z").stdout.split("\0"):
-        meta, _, path = entry.partition("\t")
-        if path:
-            indexed[unicodedata.normalize("NFC", path)] = meta.split()[1]
+    indexed = _index_blobs(ws)
     must = set()
     for rel, content, _ in plan:
         current = indexed.get(unicodedata.normalize("NFC", rel))
