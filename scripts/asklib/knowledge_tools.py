@@ -90,7 +90,11 @@ def _case_mismatch(vault: Path, parts: List[str]) -> Optional[str]:
                          if unicodedata.normalize("NFC", n).casefold() == folded), part)
         spelled.append(real)
         current = current / real
-    return "/".join(spelled) if spelled != parts else None
+    # Names equal after NFC are the same note: macOS stores decomposed names that git reports composed.
+    nfc = unicodedata.normalize
+    if [nfc("NFC", p) for p in spelled] == [nfc("NFC", p) for p in parts]:
+        return None
+    return "/".join(spelled)
 
 
 def read(w: Workspace, path: str) -> Dict[str, str]:

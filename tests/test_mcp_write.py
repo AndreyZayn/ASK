@@ -40,6 +40,14 @@ def _case_insensitive_fs():
 
 CASE_INSENSITIVE = _case_insensitive_fs()
 
+def _nfd_filesystem():
+    with tempfile.TemporaryDirectory() as tmp:
+        (Path(tmp) / 'Cafe\u0301.txt').write_text('x')
+        return (Path(tmp) / 'Caf\u00e9.txt').exists() and 'Cafe\u0301.txt' in os.listdir(tmp)
+
+
+NFD_FS = _nfd_filesystem()
+
 
 def git(ws, *args):
     proc = subprocess.run(['git', *args], cwd=str(ws), capture_output=True, text=True)
@@ -299,6 +307,37 @@ class McpWriteTests(unittest.TestCase):
         self.assertIn('not staged', str(caught.exception))
         self.assertEqual((self.vault / 'Projects/a.md').read_bytes(), original)
         self.assertEqual((self.head(), self.status(), self.staged()), before)
+
+    @unittest.skipUnless(NFD_FS, 'needs a filesystem that stores decomposed names but opens composed ones')
+    def test_nfd_stored_note_is_readable_and_writable_by_its_nfc_name(self):
+        nfd, nfc = 'Projects/Cafe\u0301.md', 'Projects/Caf\u00e9.md'
+        git(self.ws, 'config', 'core.precomposeunicode', 'true')
+        self.put(nfd, note('Cafe', 'Coffee.'))
+        self.put('Projects/INDEX.md', index_text(('Projects/a', 'Alpha'), ('Projects/Caf\u00e9', 'Cafe')))
+        git(self.ws, 'add', '-A')
+        git(self.ws, '-c', 'core.hooksPath=/dev/null', 'commit', '-q', '-m', 'Add cafe')
+        self.assertIn('Caf\u00e9.md', git(self.ws, '-c', 'core.quotePath=false', 'ls-files'))
+        self.assertEqual(kt.read(self.w, nfc)['content'], note('Cafe', 'Coffee.'))
+        self.assertEqual(kt.read(self.w, nfd)['content'], note('Cafe', 'Coffee.'))
+        result = kt.write(self.w, [{'path': nfc, 'content': note('Cafe', 'Tea.'),
+                                    'base_sha': self.sha_of(nfc)}], 'Edit cafe')
+        self.assertIs(result['committed'], True)
+        self.assertEqual(result['commit'], self.head())
+        self.assertEqual(self.status(), '')
+        self.assertEqual(kt.read(self.w, nfc)['content'], note('Cafe', 'Tea.'))
+
+    @unittest.skipUnless(NFD_FS, 'needs a filesystem that stores decomposed names but opens composed ones')
+    def test_nfd_spelled_write_to_an_nfd_stored_note_commits(self):
+        nfd = 'Projects/Cafe\u0301.md'
+        git(self.ws, 'config', 'core.precomposeunicode', 'true')
+        self.put(nfd, note('Cafe', 'Coffee.'))
+        self.put('Projects/INDEX.md', index_text(('Projects/a', 'Alpha'), ('Projects/Caf\u00e9', 'Cafe')))
+        git(self.ws, 'add', '-A')
+        git(self.ws, '-c', 'core.hooksPath=/dev/null', 'commit', '-q', '-m', 'Add cafe')
+        result = kt.write(self.w, [{'path': nfd, 'content': note('Cafe', 'Tea.'),
+                                    'base_sha': self.sha_of(nfd)}], 'Edit cafe')
+        self.assertIs(result['committed'], True)
+        self.assertEqual(self.status(), '')
 
     def test_disk_error_reports_nothing_written_and_leaves_no_trace(self):
         before = (self.head(), self.snapshot(), self.status())

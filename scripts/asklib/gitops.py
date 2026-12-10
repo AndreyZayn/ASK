@@ -11,6 +11,7 @@ import re
 import secrets
 import subprocess
 import time
+import unicodedata
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -445,6 +446,11 @@ def _is_protected(ws, rel):
         if len(parts) >= 2 and parts[1] == "rules":
             return True
     return False
+
+
+def _nfc(names):
+    """Git on macOS reports decomposed file names composed, so compare names after NFC."""
+    return {unicodedata.normalize("NFC", name) for name in names}
 
 
 def _porcelain(ws):
@@ -932,8 +938,8 @@ def _checkpoint_locked(ws, rels, message, validator, must_stage=()):
                 "user.email 'you@example.com'" % (ws, ws))
         _git(ws, "add", "-A", "--", *rels)
         if must_stage:
-            staged = set(_git(ws, "diff", "--cached", "--name-only", "--no-renames", "-z").stdout.split("\0"))
-            missing = sorted(set(must_stage) - staged)
+            staged = _nfc(_git(ws, "diff", "--cached", "--name-only", "--no-renames", "-z").stdout.split("\0"))
+            missing = sorted(name for name in must_stage if unicodedata.normalize("NFC", name) not in staged)
             if missing:
                 raise GitError("changed file was not staged: %s" % ", ".join(missing[:5]))
         if _git(ws, "diff", "--cached", "--quiet", check=False).returncode == 0:
@@ -945,7 +951,7 @@ def _checkpoint_locked(ws, rels, message, validator, must_stage=()):
                     "backup_pending": res["backup_pending"]}
         try:
             validator()
-            extras = set(_porcelain(ws)["staged"]) - set(rels)
+            extras = _nfc(_porcelain(ws)["staged"]) - _nfc(rels)
             if extras:
                 raise GitError("validator staged undeclared files: %s" %
                                ", ".join(sorted(extras)[:5]))
