@@ -10,6 +10,7 @@ import os
 import re
 import secrets
 import subprocess
+import sys
 import time
 import unicodedata
 from pathlib import Path
@@ -49,6 +50,7 @@ SECRET_BASENAMES = {
 SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 GIT_TIMEOUT = 30
 NETWORK_TIMEOUT = 60
+TERMINATE_WAIT = 10
 
 
 def _ws(workspace):
@@ -58,21 +60,67 @@ def _ws(workspace):
     return ws
 
 
+def _index_lock(ws):
+    """Where git keeps the index lock for this workspace, found without running git."""
+    git_dir = ws / ".git"
+    try:
+        if git_dir.is_file():
+            line = git_dir.read_text(encoding="utf-8").strip()
+            if line.startswith("gitdir:"):
+                git_dir = ws / line[len("gitdir:"):].strip()
+    except OSError:
+        pass
+    return git_dir / "index.lock"
+
+
+def _stop_git(proc):
+    """Ask git to exit and wait for it.
+
+    SIGTERM lets git delete its own lock files; the SIGKILL that `subprocess.run` sends on an
+    interrupt can leave `.git/index.lock` or a half-staged change behind. Kill only if git ignores it.
+    """
+    proc.terminate()
+    try:
+        proc.communicate(timeout=TERMINATE_WAIT)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+
+
+def _lock_left_behind(lock, had_lock):
+    if had_lock or not lock.exists():
+        return ""
+    return " (git left %s behind: make sure no git process is running, then remove it)" % lock
+
+
 def _git(ws, *args, check=True):
     # Note names such as `a[1].md` or `*.md` are file names here, never patterns.
+    argv = ["git", "--literal-pathspecs", *args]
+    lock = _index_lock(ws)
+    had_lock = lock.exists()
     try:
-        proc = subprocess.run(
-            ["git", "--literal-pathspecs", *args], cwd=str(ws), text=True,
-            capture_output=True, env=_git_env(), stdin=subprocess.DEVNULL,
-            timeout=NETWORK_TIMEOUT if args and args[0] in ("push", "fetch") else GIT_TIMEOUT)
+        proc = subprocess.Popen(
+            argv, cwd=str(ws), text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=_git_env(), stdin=subprocess.DEVNULL)
     except FileNotFoundError:
         raise GitError("git is not installed")
+    try:
+        out, err = proc.communicate(
+            timeout=NETWORK_TIMEOUT if args and args[0] in ("push", "fetch") else GIT_TIMEOUT)
     except subprocess.TimeoutExpired:
-        raise GitError("git %s timed out" % args[0])
-    if check and proc.returncode != 0:
-        raise GitError("git %s failed: %s" % (
-            " ".join(args), (proc.stderr or proc.stdout).strip()))
-    return proc
+        _stop_git(proc)
+        raise GitError("git %s timed out%s" % (args[0], _lock_left_behind(lock, had_lock)))
+    except BaseException:
+        _stop_git(proc)
+        note = _lock_left_behind(lock, had_lock)
+        if note:
+            print("ask: git %s was interrupted%s" % (args[0] if args else "", note), file=sys.stderr, flush=True)
+        raise
+    result = subprocess.CompletedProcess(argv, proc.returncode, out, err)
+    if check and result.returncode != 0:
+        raise GitError("git %s failed: %s%s" % (
+            " ".join(args), (err or out).strip(), _lock_left_behind(lock, had_lock)))
+    return result
 
 
 def _git_env():
