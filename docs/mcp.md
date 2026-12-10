@@ -71,7 +71,7 @@ The command prints the token once. Copy it into the agent's secret store now: on
 python3 ~/ASK/system/scripts/ask.py mcp serve --config ~/ASK --http
 ```
 
-The default is `127.0.0.1:8765`, endpoint `POST /mcp`. Use `--host` and `--port` to change it, and repeat `--allow-origin URL` to accept an `Origin` value. The server sends no CORS headers and answers `OPTIONS` with 405, so `--allow-origin` does not let a browser page call it; it only helps non-browser clients that send an `Origin` header. The server refuses to start on a non-loopback address while no token exists. On `SIGTERM` (for example `systemctl stop`) it stops accepting requests, lets requests already running finish, and exits 0. On stdio, `SIGTERM` during a write restores the files and releases the lock.
+The default is `127.0.0.1:8765`, endpoint `POST /mcp`. Use `--host` and `--port` to change it, and repeat `--allow-origin URL` to accept an `Origin` value. The server sends no CORS headers and answers `OPTIONS` with 405, so `--allow-origin` does not let a browser page call it; it only helps non-browser clients that send an `Origin` header. The server refuses to start on a non-loopback address while no token exists. On `SIGTERM` (for example `systemctl stop`) it stops accepting requests, lets requests already running finish (it waits at most 120 seconds), and exits 0. On stdio, `SIGTERM` during a write restores the files and releases the lock.
 
 ### 3. Connect a client
 
