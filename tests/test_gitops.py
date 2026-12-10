@@ -495,6 +495,53 @@ class GitopsTests(unittest.TestCase):
                 call()
             self.assertIs(run.call_args.kwargs.get("stdin"), subprocess.DEVNULL)
 
+    def test_glob_like_note_names_are_literal_pathspecs(self):
+        gitops.initialize(self.ws)
+        set_identity(self.ws)
+        vault = self.ws / "Knowledge Base"
+        (vault / "a1.md").write_text("one\n")
+        (vault / "b.md").write_text("bee\n")
+        git("add", "-A", cwd=self.ws).check_returncode()
+        git("commit", "-q", "-m", "seed", cwd=self.ws).check_returncode()
+        names = ("a[1].md", "*.md", "?.md")
+        for name in names:
+            with self.subTest(name):
+                (vault / "a1.md").write_text("owner edit for %s\n" % name)
+                (vault / "b.md").write_text("owner edit for %s\n" % name)
+                rel = "Knowledge Base/" + name
+                for content, base in ((b"new\n", None), (b"changed\n", gitops.blob_sha(b"new\n"))):
+                    result = gitops.apply_and_checkpoint(
+                        self.ws, [{"rel": rel, "content": content, "base_sha": base}], "write " + name,
+                        lambda: None, "tester")
+                    self.assertTrue(result["committed"])
+                    self.assertEqual(git("show", "--name-only", "--format=", "HEAD", cwd=self.ws).stdout.split("\n")[0], rel)
+                self.assertEqual(git("diff", "--name-only", cwd=self.ws).stdout.split("\n")[:-1],
+                                 ["Knowledge Base/a1.md", "Knowledge Base/b.md"])
+                self.assertEqual(git("diff", "--cached", "--name-only", cwd=self.ws).stdout, "")
+                deleted = gitops.apply_and_checkpoint(
+                    self.ws, [{"rel": rel, "content": None, "base_sha": gitops.blob_sha(b"changed\n")}],
+                    "drop " + name, lambda: None, "tester")
+                self.assertTrue(deleted["committed"])
+                self.assertEqual(git("show", "--name-only", "--format=", "HEAD", cwd=self.ws).stdout.split("\n")[0], rel)
+                self.assertEqual(git("diff", "--name-only", cwd=self.ws).stdout.split("\n")[:-1],
+                                 ["Knowledge Base/a1.md", "Knowledge Base/b.md"])
+                git("checkout", "--", "Knowledge Base/a1.md", "Knowledge Base/b.md", cwd=self.ws).check_returncode()
+
+    def test_checkpoint_of_a_glob_like_name_does_not_stage_its_matches(self):
+        gitops.initialize(self.ws)
+        set_identity(self.ws)
+        vault = self.ws / "Knowledge Base"
+        (vault / "a1.md").write_text("one\n")
+        git("add", "-A", cwd=self.ws).check_returncode()
+        git("commit", "-q", "-m", "seed", cwd=self.ws).check_returncode()
+        (vault / "a1.md").write_text("owner edit\n")
+        (vault / "a[1].md").write_text("literal\n")
+        result = gitops.checkpoint(self.ws, ["Knowledge Base/a[1].md"], "literal", lambda: None)
+        self.assertTrue(result["committed"])
+        self.assertEqual(git("show", "--name-only", "--format=", "HEAD", cwd=self.ws).stdout.split("\n")[0],
+                         "Knowledge Base/a[1].md")
+        self.assertEqual(git("diff", "--name-only", cwd=self.ws).stdout, "Knowledge Base/a1.md\n")
+
     def test_runtime_symlink_is_never_written(self):
         gitops.initialize(self.ws)
         outside = self.base / "outside-state"

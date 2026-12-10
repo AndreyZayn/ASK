@@ -59,9 +59,10 @@ def _ws(workspace):
 
 
 def _git(ws, *args, check=True):
+    # Note names such as `a[1].md` or `*.md` are file names here, never patterns.
     try:
         proc = subprocess.run(
-            ["git", *args], cwd=str(ws), text=True,
+            ["git", "--literal-pathspecs", *args], cwd=str(ws), text=True,
             capture_output=True, env=_git_env(), stdin=subprocess.DEVNULL,
             timeout=NETWORK_TIMEOUT if args and args[0] in ("push", "fetch") else GIT_TIMEOUT)
     except FileNotFoundError:
