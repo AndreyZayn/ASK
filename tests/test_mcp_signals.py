@@ -80,6 +80,11 @@ class SigtermTests(unittest.TestCase):
         self.addCleanup(proc.kill)
         return proc
 
+    def finish(self, proc):
+        """Wait for exit, then read stderr once: a second read returns nothing, so an assertion on it would never fire."""
+        code = proc.wait(timeout=WAIT)
+        return code, proc.stderr.read()
+
     def wait_for(self, predicate, what):
         deadline = time.time() + WAIT
         while time.time() < deadline:
@@ -103,13 +108,15 @@ class SigtermTests(unittest.TestCase):
         self.wait_for(marker.exists, 'the write to reach validation')
         self.assertTrue((self.ws / '.ask/gitops.lock').exists())
         proc.send_signal(signal.SIGTERM)
-        self.assertEqual(proc.wait(timeout=WAIT), 0, proc.stderr.read())
+        code, stderr = self.finish(proc)
+        self.assertEqual(code, 0, stderr)
+        self.assertIn('interrupted, shutting down', stderr)
+        self.assertNotIn('Traceback', stderr)
         self.assertFalse((self.ws / '.ask/gitops.lock').exists())
         self.assertEqual(git(self.ws, 'status', '--porcelain', '-uall'), '')
         self.assertEqual(git(self.ws, 'diff', '--cached', '--name-only'), '')
         self.assertEqual((self.vault / 'Projects/a.md').read_bytes(), original)
         self.assertFalse((self.vault / 'Projects/n.md').exists())
-        self.assertNotIn('Traceback', proc.stderr.read())
 
     def test_stdio_interrupt_exits_cleanly_and_restores_the_sigterm_handler(self):
         def interrupted():
@@ -130,8 +137,10 @@ class SigtermTests(unittest.TestCase):
             self.assertTrue(line, 'server exited before listening: %r' % lines)
             lines.append(line)
         proc.send_signal(signal.SIGTERM)
-        self.assertEqual(proc.wait(timeout=WAIT), 0, proc.stderr.read())
-        self.assertNotIn('Traceback', proc.stderr.read())
+        code, stderr = self.finish(proc)
+        self.assertEqual(code, 0, stderr)
+        self.assertIn('interrupted, shutting down', stderr)
+        self.assertNotIn('Traceback', stderr)
 
     def test_http_sigterm_lets_a_running_write_finish(self):
         marker = self.ws.parent / 'validating'
@@ -158,7 +167,9 @@ class SigtermTests(unittest.TestCase):
         sender.start()
         self.wait_for(marker.exists, 'the write to reach validation')
         proc.send_signal(signal.SIGTERM)
-        self.assertEqual(proc.wait(timeout=WAIT), 0, proc.stderr.read())
+        code, stderr = self.finish(proc)
+        self.assertEqual(code, 0, stderr)
+        self.assertNotIn('Traceback', stderr)
         sender.join(WAIT)
         self.assertTrue(replies and replies[0]['result']['structuredContent']['committed'], replies)
         self.assertEqual(git(self.ws, 'log', '-1', '--format=%s').splitlines()[0], 'Add n')
