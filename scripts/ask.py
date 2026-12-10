@@ -600,7 +600,7 @@ def run(args):
 
 
 def main():
-    if len(sys.argv)>1 and sys.argv[1] in {'setup','doctor','agent','checkpoint','sync','write','backup'}:
+    if len(sys.argv)>1 and sys.argv[1] in {'setup','doctor','agent','checkpoint','sync','write','backup','mcp'}:
         from asklib import v1
         return v1.dispatch(sys.modules[__name__], sys.argv[1:])
     parser=argparse.ArgumentParser(prog='ask.py'); sub=parser.add_subparsers(dest='command',required=True)

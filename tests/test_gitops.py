@@ -11,7 +11,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from asklib import gitops  # noqa: E402
+from asklib import gitops, v1, validation  # noqa: E402
 
 
 def git(*args, cwd, env=None):
@@ -454,6 +454,46 @@ class GitopsTests(unittest.TestCase):
                 gitops.begin_write(self.ws, "other")
         finally:
             gitops._release_lock(self.ws)
+
+    def test_lock_of_a_dead_process_is_reclaimed(self):
+        gitops.initialize(self.ws)
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        gitops._ask_dir(self.ws)
+        lock = gitops._lock_path(self.ws)
+        lock.write_text(json.dumps({"pid": dead.pid, "time": 0}), encoding="utf-8")
+        gitops._acquire_lock(self.ws)
+        try:
+            self.assertEqual(json.loads(lock.read_text(encoding="utf-8"))["pid"], os.getpid())
+        finally:
+            gitops._release_lock(self.ws)
+        self.assertFalse(lock.exists())
+
+    def test_lock_of_a_live_or_unreadable_owner_is_kept_and_named(self):
+        gitops.initialize(self.ws)
+        gitops._ask_dir(self.ws)
+        lock = gitops._lock_path(self.ws)
+        alive = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(alive.wait)
+        self.addCleanup(alive.kill)
+        for content in (json.dumps({"pid": alive.pid, "time": 0}), "not json",
+                        json.dumps({"time": 0}), json.dumps({"pid": "x"})):
+            with self.subTest(content=content):
+                lock.write_text(content, encoding="utf-8")
+                with self.assertRaises(gitops.GitError) as caught:
+                    gitops._acquire_lock(self.ws)
+                self.assertIn(str(lock), str(caught.exception))
+                self.assertEqual(lock.read_text(encoding="utf-8"), content)
+
+    def test_git_and_gh_subprocesses_never_read_the_callers_stdin(self):
+        # The stdio MCP server's stdin carries JSON-RPC; a child that inherits it would swallow requests.
+        done = subprocess.CompletedProcess([], 0, "", "")
+        calls = (lambda: gitops._git(self.ws, "status"), lambda: gitops._gh("--version"),
+                 lambda: validation._git_run(["status"], self.ws), lambda: v1._git(self.ws, "status"))
+        for call in calls:
+            with mock.patch("subprocess.run", return_value=done) as run:
+                call()
+            self.assertIs(run.call_args.kwargs.get("stdin"), subprocess.DEVNULL)
 
     def test_runtime_symlink_is_never_written(self):
         gitops.initialize(self.ws)

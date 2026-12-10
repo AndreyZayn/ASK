@@ -9,10 +9,10 @@ import shlex
 import subprocess
 import sys
 
-from . import backup, gitops, runtime, validation, setup_checks, onboarding
+from . import backup, gitops, runtime, validation, setup_checks, onboarding, mcp_tokens
 
 VERSION = '1.1.1'
-COMMANDS = {'setup', 'doctor', 'agent', 'checkpoint', 'sync', 'write', 'backup'}
+COMMANDS = {'setup', 'doctor', 'agent', 'checkpoint', 'sync', 'write', 'backup', 'mcp'}
 
 
 def emit(value):
@@ -28,7 +28,8 @@ def _save(path, value):
 
 
 def _git(ws, *args):
-    return subprocess.run(['git', *args], cwd=str(ws), capture_output=True, text=True, timeout=30)
+    return subprocess.run(['git', *args], cwd=str(ws), capture_output=True, text=True, timeout=30,
+                          stdin=subprocess.DEVNULL)
 
 
 def _context(api, config):
@@ -262,7 +263,32 @@ def dispatch(api, argv):
     p=subs.add_parser('backup'); actions=p.add_subparsers(dest='action',required=True)
     for action in ('enable','disable','run','status'):
         q=actions.add_parser(action); q.add_argument('--config',required=True)
+    p=subs.add_parser('mcp'); groups=p.add_subparsers(dest='group',required=True)
+    token=groups.add_parser('token'); actions=token.add_subparsers(dest='action',required=True)
+    for action in ('add','list','revoke'):
+        q=actions.add_parser(action); q.add_argument('--config',required=True)
+        if action=='add':
+            q.add_argument('--actor',required=True)
+            q.add_argument('--read-only',action='store_true')
+        if action=='revoke': q.add_argument('--id',required=True)
+    serve=groups.add_parser('serve'); serve.add_argument('--config',required=True)
+    mode=serve.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--stdio',action='store_true'); mode.add_argument('--http',action='store_true')
+    serve.add_argument('--actor',help='stdio only: the actor recorded on commits')
+    serve.add_argument('--read-only',action='store_true',help='stdio only: do not offer ask_write')
+    serve.add_argument('--host',help='http only (default 127.0.0.1)')
+    serve.add_argument('--port',type=int,choices=range(65536),metavar='PORT',help='http only (default 8765)')
+    serve.add_argument('--allow-origin',action='append',default=[],metavar='URL',help='http only: browser Origin to accept; repeatable')
     args=parser.parse_args(argv)
+    if args.command=='mcp' and args.group=='serve':
+        # stdout is the JSON-RPC channel on stdio, so serving never goes through emit().
+        from . import mcp_server
+        if args.stdio:
+            if not args.actor: serve.error('--stdio requires --actor')
+            if args.host is not None or args.port is not None or args.allow_origin: serve.error('--host, --port and --allow-origin apply to --http only')
+            return mcp_server.serve_stdio(args.config,args.actor,args.read_only)
+        if args.actor or args.read_only: serve.error('--actor and --read-only apply to --stdio only; HTTP takes both from the token')
+        return mcp_server.serve_http(args.config,args.host or '127.0.0.1',8765 if args.port is None else args.port,args.allow_origin)
     try:
         if args.command=='setup': return _setup(api,args)
         cp,ctx=_context(api,args.config); ws=cp.parent
@@ -275,6 +301,10 @@ def dispatch(api, argv):
                 result = runtime.record_verification(cp,args.runtime,_json(Path(args.evidence))) if args.evidence else {'state':'verification-required','instructions':runtime.verification_prompt(cp)}
             else:
                 result=getattr(runtime,{'status':'inspect'}.get(args.action,args.action))(cp,args.runtime)
+        elif args.command=='mcp':  # group is 'token'; 'serve' returned above
+            if args.action=='add': result=mcp_tokens.add(ws,args.actor,not args.read_only)
+            elif args.action=='list': result={'tokens':mcp_tokens.list_tokens(ws)}
+            else: result=mcp_tokens.revoke(ws,args.id)
         elif args.command=='sync': result=gitops.sync(ws)
         elif args.command=='checkpoint':
             _check_write_scope(api,cp,ctx,args.files,args.owner_approved)

@@ -4,17 +4,28 @@
 No network except through the installed `gh` CLI (repo visibility checks and
 creation) and Git remote operations. No force-push, no stash, no rebase.
 """
+import hashlib
 import json
 import os
 import re
 import secrets
 import subprocess
 import time
+import unicodedata
 from pathlib import Path
 from urllib.parse import urlsplit
 
 class GitError(Exception):
     pass
+
+
+class CommittedError(GitError):
+    """The local commit landed but the remote refused it; the commit must be kept."""
+
+    def __init__(self, commit, message):
+        super().__init__(message)
+        self.commit = commit
+        self.detail = message
 
 
 ASK_DIR = ".ask"
@@ -51,7 +62,7 @@ def _git(ws, *args, check=True):
     try:
         proc = subprocess.run(
             ["git", *args], cwd=str(ws), text=True,
-            capture_output=True, env=_git_env(),
+            capture_output=True, env=_git_env(), stdin=subprocess.DEVNULL,
             timeout=NETWORK_TIMEOUT if args and args[0] in ("push", "fetch") else GIT_TIMEOUT)
     except FileNotFoundError:
         raise GitError("git is not installed")
@@ -103,13 +114,56 @@ def _lock_path(ws):
     return ws / ASK_DIR / LOCK_NAME
 
 
+def _lock_owner_is_gone(path):
+    """True only when the lock records a pid that no longer exists on this machine."""
+    try:
+        pid = json.loads(path.read_text(encoding="utf-8")).get("pid")
+    except (OSError, ValueError, AttributeError):
+        return False
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 or pid == os.getpid():
+        return False
+    if os.name == "nt":
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def _reclaim_stale_lock(path):
+    # Rename first: of several processes that find the same stale lock only one wins the
+    # rename, so none of them can delete a lock another process has just taken.
+    claimed = path.with_name("%s.stale-%s" % (path.name, secrets.token_hex(4)))
+    try:
+        os.rename(str(path), str(claimed))
+    except OSError:
+        return
+    if _lock_owner_is_gone(claimed):
+        claimed.unlink()
+        return
+    try:
+        os.link(str(claimed), str(path))
+    except OSError:
+        pass
+    claimed.unlink()
+
+
 def _acquire_lock(ws):
     _ask_dir(ws)
     path = _lock_path(ws)
-    try:
-        fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    except FileExistsError:
-        raise GitError("another ASK git/backup operation is in progress")
+    for _ in range(2):
+        try:
+            fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except FileExistsError:
+            if not _lock_owner_is_gone(path):
+                raise GitError("another ASK git/backup operation is in progress (lock file: %s)" % path)
+            _reclaim_stale_lock(path)
+    else:
+        raise GitError("another ASK git/backup operation is in progress (lock file: %s)" % path)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(json.dumps({"pid": os.getpid(), "time": time.time()}))
     return path
@@ -336,8 +390,8 @@ def _is_secret_or_state(rel):
     return False
 
 
-def _check_rel(ws, value):
-    if not isinstance(value, str) or not value:
+def _check_rel(ws, value, must_exist=True):
+    if not isinstance(value, str) or not value or "\0" in value:
         raise GitError("path must be a non-empty relative path")
     if "\\" in value:
         raise GitError("unsafe path: %s" % value)
@@ -363,8 +417,9 @@ def _check_rel(ws, value):
         raise GitError("refused secret/state path: %s" % value)
     if full.is_dir():
         raise GitError("checkpoint paths must name individual files: %s" % value)
-    if not full.exists() and _git(ws, "ls-files", "--error-unmatch", "--",
-                                  p.as_posix(), check=False).returncode != 0:
+    if must_exist and not full.exists() and _git(
+            ws, "ls-files", "--error-unmatch", "--", p.as_posix(),
+            check=False).returncode != 0:
         raise GitError("checkpoint path does not exist or track a deletion: %s" % value)
     return p.as_posix()
 
@@ -374,24 +429,28 @@ def _is_protected(ws, rel):
     if normalized in {name.casefold() for name in WORKSPACE_FILES} or normalized == 'system' or normalized.startswith('system/'):
         return True
     vault, boot = _load_vault(ws)
-    try:
-        vault_rel = (ws / rel).resolve().relative_to(vault.resolve())
-    except ValueError:
+    target = [part.casefold() for part in (ws / rel).resolve().parts]
+    root = [part.casefold() for part in vault.resolve().parts]
+    if target[:len(root)] != root:
         return False
-    vrel = vault_rel.as_posix()
-    parts = vault_rel.parts
+    parts = target[len(root):]
     if not parts:
         return False
-    if len(parts) == 1 and (parts[0].lower() in VAULT_ROOT_PROTECTED or
-                            any(term in parts[0].lower() for term in
+    if len(parts) == 1 and (parts[0] in VAULT_ROOT_PROTECTED or
+                            any(term in parts[0] for term in
                                 ("taxonomy", "ontology", "continuity", "schema", "tags"))):
         return True  # vault-root policy/schema/tag notes
-    if parts[0] == "Agents":
+    if parts[0] == "agents":
         if len(parts) == 2 and parts[1] in ("roster.md", "ontology.md"):
             return True
         if len(parts) >= 2 and parts[1] == "rules":
             return True
     return False
+
+
+def _nfc(names):
+    """Git on macOS reports decomposed file names composed, so compare names after NFC."""
+    return {unicodedata.normalize("NFC", name) for name in names}
 
 
 def _porcelain(ws):
@@ -511,7 +570,7 @@ def _gh(*args):
     try:
         proc = subprocess.run(
             ["gh", *args], text=True, capture_output=True,
-            env=_git_env(), timeout=NETWORK_TIMEOUT)
+            env=_git_env(), stdin=subprocess.DEVNULL, timeout=NETWORK_TIMEOUT)
     except FileNotFoundError:
         raise GitError("gh CLI is not installed; cannot verify remote privacy")
     except subprocess.TimeoutExpired:
@@ -719,7 +778,192 @@ def checkpoint(workspace, paths, message, validator, owner_approved=False,
         _release_lock(ws)
 
 
-def _checkpoint_locked(ws, rels, message, validator):
+def blob_sha(data):
+    """Git blob SHA-1, identical to `git hash-object`."""
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def _write_atomic(path, data, mode):
+    tmp = path.with_name(".%s.%s.tmp" % (path.name, secrets.token_hex(4)))
+    fd = os.open(str(tmp), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if mode is not None:
+            os.chmod(str(tmp), mode)
+        os.replace(str(tmp), str(path))
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _head(ws):
+    proc = _git(ws, "rev-parse", "--verify", "HEAD", check=False)
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def _unstage(ws, rels, has_head):
+    if has_head:
+        _git(ws, "reset", "-q", "--", *rels, check=False)
+    else:
+        _git(ws, "rm", "--cached", "-q", "--ignore-unmatch", "--", *rels, check=False)
+
+
+def _restore(ws, rels, snapshots, created_dirs):
+    failed = []
+    for rel in rels:
+        data, mode = snapshots[rel]
+        path = ws / rel
+        try:
+            if data is None:
+                if path.exists() or path.is_symlink():
+                    path.unlink()
+            else:
+                _write_atomic(path, data, mode)
+        except OSError:
+            failed.append(rel)
+    for directory in sorted(created_dirs, key=lambda p: len(p.parts), reverse=True):
+        try:
+            directory.rmdir()
+        except OSError:
+            pass
+    return failed
+
+
+def apply_and_checkpoint(workspace, changes, message, validator, actor):
+    """Write or delete files, validate the staged snapshot, commit and push.
+
+    Each change is {"rel", "content" (bytes, or None to delete), "base_sha"}.
+    Everything happens under one lock. If anything fails before the commit,
+    every touched file returns to its exact prior bytes and nothing stays staged.
+    """
+    ws = _ensure_root(workspace)
+    if not isinstance(changes, (list, tuple)) or not changes:
+        raise GitError("changes must be a non-empty list")
+    if not isinstance(message, str) or not message.strip():
+        raise GitError("message must be a non-empty string")
+    if not callable(validator):
+        raise GitError("validator must be callable")
+    if (not isinstance(actor, str) or not actor.strip()
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in actor)):
+        raise GitError("actor must be a non-empty single-line string")
+    plan = []
+    for change in changes:
+        content, base = change.get("content"), change.get("base_sha")
+        if content is not None and not isinstance(content, bytes):
+            raise GitError("content must be bytes or None")
+        if base is not None and not isinstance(base, str):
+            raise GitError("base_sha must be a string or None")
+        rel = _check_rel(ws, change.get("rel"), must_exist=False)
+        if content is None and base is None:
+            raise GitError("delete requires base_sha: %s" % rel)
+        if _is_protected(ws, rel):
+            raise GitError("protected path needs owner approval: %s" % rel)
+        plan.append((rel, content, base))
+    rels = [rel for rel, _, _ in plan]
+    if len(set(rels)) != len(rels):
+        raise GitError("duplicate paths in changes")
+    _acquire_lock(ws)
+    try:
+        porc = _porcelain(ws)
+        if porc["conflicts"]:
+            raise GitError("unresolved conflict present")
+        if porc["staged"]:
+            raise GitError("preexisting staged file present, refusing: %s" % porc["staged"][0])
+        snapshots = {}
+        for rel, _, base in plan:
+            path = ws / rel
+            data = path.read_bytes() if path.is_file() else None
+            current = blob_sha(data) if data is not None else None
+            if current != base:
+                raise GitError("conflict: %s expected %s found %s"
+                               % (rel, base or "absent", current or "absent"))
+            snapshots[rel] = (data, path.stat().st_mode & 0o777 if data is not None else None)
+        head_before = _head(ws)
+        created_dirs = []
+        try:
+            for rel, content, _ in plan:
+                path = ws / rel
+                if content is None:
+                    path.unlink()
+                    continue
+                missing = []
+                parent = path.parent
+                while not parent.exists():
+                    missing.append(parent)
+                    parent = parent.parent
+                path.parent.mkdir(parents=True, exist_ok=True)
+                created_dirs.extend(missing)
+                _write_atomic(path, content, snapshots[rel][1])
+            return _checkpoint_locked(
+                ws, rels, message.strip() + "\n\nASK-Actor: " + actor.strip(), validator,
+                _must_stage(ws, plan))
+        except CommittedError as exc:
+            return {"committed": True, "commit": exc.commit, "pushed": False,
+                    "backup_pending": True, "reason": "remote-refused",
+                    "detail": exc.detail[:500]}
+        except BaseException as exc:
+            if getattr(exc, "ask_committed", False):
+                raise
+            try:
+                failed = _restore(ws, rels, snapshots, created_dirs)
+            finally:
+                try:
+                    _unstage(ws, rels, head_before is not None)
+                except GitError:
+                    pass
+            if failed:
+                raise GitError("could not restore %s after: %s" % (", ".join(failed), exc))
+            raise
+    finally:
+        _release_lock(ws)
+
+
+def _landed_commit(ws, tree, head_before):
+    """Return HEAD when it is the commit of `tree` made directly on `head_before`, else None."""
+    try:
+        head = _head(ws)
+        if head is None or head == head_before:
+            return None
+        if _git(ws, "rev-parse", "HEAD^{tree}").stdout.strip() != tree:
+            return None
+        parent = _git(ws, "rev-parse", "--verify", "-q", "HEAD^", check=False)
+        if (parent.stdout.strip() if parent.returncode == 0 else None) != head_before:
+            return None
+        return head
+    except GitError:
+        return None
+
+
+def _must_stage(ws, plan):
+    """Paths whose new bytes differ from what the index holds, so `git add` has to stage them.
+
+    The index is the reference, not the working-tree snapshot: a note with local edits that is
+    written back to its committed bytes changes nothing to stage. A path spelled with the wrong
+    case has no index entry, so it always counts as needing staging.
+    """
+    indexed = {}
+    for entry in _git(ws, "ls-files", "-s", "-z").stdout.split("\0"):
+        meta, _, path = entry.partition("\t")
+        if path:
+            indexed[unicodedata.normalize("NFC", path)] = meta.split()[1]
+    must = set()
+    for rel, content, _ in plan:
+        current = indexed.get(unicodedata.normalize("NFC", rel))
+        if content is None:
+            if current is not None:
+                must.add(rel)
+        elif current != blob_sha(content):
+            must.add(rel)
+    return must
+
+
+def _checkpoint_locked(ws, rels, message, validator, must_stage=()):
         porc = _porcelain(ws)
         if porc["conflicts"]:
             raise GitError("unresolved conflict present")
@@ -732,6 +976,11 @@ def _checkpoint_locked(ws, rels, message, validator):
                 "user.name 'Your Name' && git -C %s config "
                 "user.email 'you@example.com'" % (ws, ws))
         _git(ws, "add", "-A", "--", *rels)
+        if must_stage:
+            staged = _nfc(_git(ws, "diff", "--cached", "--name-only", "--no-renames", "-z").stdout.split("\0"))
+            missing = sorted(name for name in must_stage if unicodedata.normalize("NFC", name) not in staged)
+            if missing:
+                raise GitError("changed file was not staged: %s" % ", ".join(missing[:5]))
         if _git(ws, "diff", "--cached", "--quiet", check=False).returncode == 0:
             res = _push(ws) if (_ahead_behind(ws)["ahead"] > 0 or
                                 _upstream(ws) is None) else \
@@ -741,7 +990,7 @@ def _checkpoint_locked(ws, rels, message, validator):
                     "backup_pending": res["backup_pending"]}
         try:
             validator()
-            extras = set(_porcelain(ws)["staged"]) - set(rels)
+            extras = _nfc(_porcelain(ws)["staged"]) - _nfc(rels)
             if extras:
                 raise GitError("validator staged undeclared files: %s" %
                                ", ".join(sorted(extras)[:5]))
@@ -755,14 +1004,31 @@ def _checkpoint_locked(ws, rels, message, validator):
                     _git(ws, "rm", "--cached", "-q", "--ignore-unmatch",
                          "--", *indexed)
             raise GitError("validator rejected staged snapshot: %s" % e)
-        _git(ws, "commit", "-m", message.strip())
-        sha = _git(ws, "rev-parse", "HEAD").stdout.strip()
+        tree = _git(ws, "write-tree").stdout.strip()
+        head_before = _head(ws)
+        try:
+            _git(ws, "commit", "-m", message.strip())
+            sha = _git(ws, "rev-parse", "HEAD").stdout.strip()
+        except BaseException as e:
+            # An interrupt can arrive after git finished the commit; callers must not roll that back.
+            sha = _landed_commit(ws, tree, head_before)
+            if sha is None:
+                raise
+            if not isinstance(e, Exception):
+                e.ask_committed = True
+                raise
+            return {"committed": True, "commit": sha, "pushed": False,
+                    "backup_pending": True, "reason": "commit-interrupted"}
         try:
             res = _push(ws)
         except GitError as e:
             if _policy_refusal(e):
-                raise GitError('Local commit %s saved; remote refused: %s' % (sha, e))
+                raise CommittedError(sha, 'Local commit %s saved; remote refused: %s' % (sha, e))
             return {"committed": True, "commit": sha, "pushed": False,
                     "backup_pending": True, "reason": "privacy-unverified"}
+        except BaseException as e:
+            # Interrupted after the commit landed: callers must not roll the files back.
+            e.ask_committed = True
+            raise
         return {"committed": True, "commit": sha, "pushed": res["pushed"],
                 "backup_pending": res["backup_pending"]}

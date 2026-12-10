@@ -6,7 +6,7 @@ ASK is a complete local working system containing an Obsidian-compatible knowled
 
 - `templates/vault/` contains neutral Markdown notes copied into a new private workspace. The default bootstrap order is `date.md`, `INDEX.md`, `agents.md`, `knowledge-map.md`.
 - `scripts/note_schema.py` defines generic machine validation rules; the vault describes the corresponding human-readable schema.
-- `scripts/ask.py` is the Python 3.9+ standard-library entry point. The V1 controller provides setup, runtime connection and status, write markers, scoped checkpoints, sync, backup, validation, bootstrap output, and graph export. See [install.md](install.md), [runtime.md](runtime.md), and [backup.md](backup.md).
+- `scripts/ask.py` is the Python 3.9+ standard-library entry point. The V1 controller provides setup, runtime connection and status, write markers, scoped checkpoints, sync, backup, validation, bootstrap output, graph export, and the optional MCP server (`mcp`). See [install.md](install.md), [runtime.md](runtime.md), and [backup.md](backup.md).
 - The installed `system/` contains scripts, schemas, templates and guides; `artifacts/` holds private working files outside the graph. The installed scripts are the execution source for hooks, agent guidance and scheduled backup.
 - `install-manifest.json` lists the reviewed distribution files copied into an installation. Update it when adding or removing public scripts, schemas, templates, documentation or the root README/license; unlisted local checkout files are never installed.
 - Default workspace locations and validation rules are defined in installed scripts. Existing legacy `ask.json` installations remain readable without migration.
@@ -22,7 +22,7 @@ The lower-level `init --workspace PATH [--vault-name NAME]` creates a local read
 
 In version 1 configuration, `vault_root` is relative to the config file or an explicit absolute owner-selected path; `schema_path` is relative to the config file and cannot use traversal; and `bootstrap_files` is an ordered list of vault-relative notes. Bootstrap and `access.read` / `access.write` paths cannot be absolute, contain a `..` segment, or escape the vault. Lower-level `init` defaults to `access.read` of `["."]` and `access.write` of `[]`. Setup provides a `--read-only` option or scoped content-writer declarations. Changes to bootstrap order and access declarations need owner direction.
 
-Access declarations tell an agent what the owner intends it to read or write. They do not enforce access. The agent runtime's actual filesystem permissions control what it can reach, so the owner must constrain runtime access and explicitly grant any desired write permission.
+Access declarations tell an agent what the owner intends it to read or write. For an agent that reads files directly, they do not enforce access: the agent runtime's actual filesystem permissions control what it can reach, so the owner must constrain runtime access and explicitly grant any desired write permission. The optional MCP server ([mcp.md](mcp.md)) is different. It enforces `access.read` and `access.write`, refuses protected policy notes, and commits a write only if the staged snapshot validates.
 
 ## Validation and bootstrap
 
@@ -34,6 +34,6 @@ The default four bootstrap files orient an agent in each new user project contex
 
 `graph --config PATH [--output PATH]` emits a deterministic JSON index with vault-relative note IDs, selected metadata, and directed edges. Ordinary Markdown wikilinks become `navigational` edges. The `governed_by`, `depends_on`, `derived_from`, and `associated_with` fields produce directed edges with their corresponding relation names. The exporter validates the vault first. Note integrity findings exit with status `1` and prevent export; configuration, usage, and I/O errors exit with status `2`. Output goes to stdout by default; an explicit output must be a new path outside the distribution and private vault, and is created only after validation succeeds.
 
-The JSON is a derived, read-only view of Markdown. Notes remain canonical, and graph edges do not grant runtime access. Agent task-board services and their scripts are outside the public ASK distribution. Optional scheduled backup does not schedule an AI agent. No hosted service or runtime permission enforcement is bundled.
+The JSON is a derived, read-only view of Markdown. Notes remain canonical, and graph edges do not grant runtime access. Agent task-board services and their scripts are outside the public ASK distribution. Optional scheduled backup does not schedule an AI agent. The optional MCP server (`mcp serve`) is the only bundled service, and it runs on a host you choose. Runtime permission enforcement is not bundled.
 
 For native installations, the repository-local Git setting `ask.readOnly` records the advisory write mode. A restored clone defaults to read-only when setup is rerun because Git does not copy local settings. To explicitly permit normal write declarations on that clone, run `git -C /path/to/your-workspace config --local ask.readOnly false` and reconnect the agent runtime. This declaration does not enforce filesystem permissions.

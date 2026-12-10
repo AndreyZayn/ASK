@@ -5,7 +5,7 @@ Agentic System Knowledge (ASK) installs a reusable structure and working validat
 | Area | Delivered behavior | Boundary |
 | --- | --- | --- |
 | Knowledge hierarchy | Projects and explicit archive; People, Personal, Tasks, Memory; Agents roles, rules, loops, capabilities, empty automation catalog | Project layers and local inventories are enrolled by the owner as needed |
-| Bootstrap and routing | Four ordered notes, task-to-rule gates, minimal retrieval, delegated-worker exception | Instructions depend on the host honoring them; no permission enforcement |
+| Bootstrap and routing | Four ordered notes, task-to-rule gates, minimal retrieval, delegated-worker exception | Instructions depend on the host honoring them; no permission enforcement, except in the optional MCP server, which enforces access declarations ([mcp.md](mcp.md)) |
 | Roles and workflows | Eleven hats; separate software planning, development, QA, release/operations, practice improvement loops | Hats add judgment, not identities, invocation, authority, or background execution |
 | Continuity | Durable capture/exclusion and placement matrix, provenance, nearest-index linking, date/log upkeep, explicit closeout outcomes | No automatic copying from conversations or private sources |
 | Completion | Task owner, outcome, target, authority, repair, blocker and handoff contract | No completion prototype, task-board service, or agent lifecycle hooks |

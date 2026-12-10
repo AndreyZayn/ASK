@@ -28,6 +28,10 @@ Setup copies the reusable tools into `ASK/system/` and creates `ASK/artifacts/` 
 
 Open `/path/to/your-workspace/Knowledge Base` as a vault in Obsidian, if you use Obsidian. No plugin is required. See [installation](docs/install.md), [runtime verification](docs/runtime.md), [backup and recovery](docs/backup.md), and [upgrades](docs/upgrades.md).
 
+## Connect any agent over MCP
+
+`python3 system/scripts/ask.py mcp serve --config /path/to/your-workspace --stdio --actor agent-name` lets any Model Context Protocol client search, read and, if you allow it, write your notes. Every write passes the validator and is committed with an `ASK-Actor` trailer, or it is rolled back. The same server can run over HTTP with a per-agent bearer token for agents on other machines. See [the MCP guide](docs/mcp.md).
+
 ## What a fresh workspace includes
 
 ```text

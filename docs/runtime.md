@@ -14,7 +14,7 @@ Status and doctor emit JSON. `agent verify` prints a procedure; it does **not** 
 
 An authenticated remote session can be tested through an owner-provided connection, but neither configuration nor a local test proves a remote session works. Cursor and generic runtimes may require manual persistence and proof; unsupported registration must be reported rather than silently skipped.
 
-The default `init` command remains a lower-level local bootstrap with read-only declarations; `bootstrap --config PATH` prints an adapter, not a runtime connection. No note or instruction text enforces filesystem or service permissions. Limit those in the runtime itself and obtain owner authorization for writes, publication, and external actions.
+The default `init` command remains a lower-level local bootstrap with read-only declarations; `bootstrap --config PATH` prints an adapter, not a runtime connection. No note or instruction text enforces filesystem or service permissions, except in the optional MCP server, which enforces access declarations ([mcp.md](mcp.md)). Limit those in the runtime itself and obtain owner authorization for writes, publication, and external actions.
 
 ## Runtime support matrix
 
@@ -31,6 +31,7 @@ Managed means ASK can safely append/update/remove its delimited instruction bloc
 | OpenClaw | Manual, per selected agent and run type | Determine the active agent workspace and instruction surface; merge the bootstrap there. For a scheduled or heartbeat run, explicitly deliver the required context in that run's payload and test it separately. ASK does not create jobs, bindings, or provider credentials |
 | Muse / Dot hosted assistants | Manual, connection-dependent | Use the product's supported persistent instructions if available and an owner-authorized host connection. Verify the host can read the chosen vault and test a new hosted session. If either surface is unavailable, report unsupported persistent registration; a local worker's success does not prove hosted startup |
 | Muse Code | Manual, persistence unverified | Inspect the installed runtime's documented instruction-loading surface before applying the generated adapter. No global path is assumed. If none is supported, supply bootstrap per authorized run and report persistent enrollment incomplete |
+| Any MCP client | `ask.py mcp serve` over stdio or HTTP; see [mcp.md](mcp.md) | Add the server to the client's MCP configuration and test a fresh session: `ask_bootstrap` must return the four notes. This is not instruction-file registration, so complete [onboarding](onboarding.md) separately |
 | Other runtimes | Manual | Identify a documented persistent instruction surface, preserve it, use `bootstrap --config PATH` as the content source, and perform fresh-session proof |
 
 The added file targets follow [Amp's personal guidance documentation](https://ampcode.com/docs/customize/agents-md), [Factory's personal instruction discovery](https://docs.factory.com/harness/agents-md), and [Antigravity's global rules](https://antigravity.google/docs/rules). These sources establish intended discovery, not live provider connectivity. ASK does not change credentials, permission settings, or provider configuration. Existing symlinked instruction files are preserved and rejected for automatic editing; integrate through the owning system manually.
