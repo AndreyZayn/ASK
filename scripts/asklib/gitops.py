@@ -900,9 +900,9 @@ def apply_and_checkpoint(workspace, changes, message, validator, actor):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 created_dirs.extend(missing)
                 _write_atomic(path, content, snapshots[rel][1])
-            changed = {rel for rel, content, _ in plan if content != snapshots[rel][0]}
             return _checkpoint_locked(
-                ws, rels, message.strip() + "\n\nASK-Actor: " + actor.strip(), validator, changed)
+                ws, rels, message.strip() + "\n\nASK-Actor: " + actor.strip(), validator,
+                _must_stage(ws, plan))
         except CommittedError as exc:
             return {"committed": True, "commit": exc.commit, "pushed": False,
                     "backup_pending": True, "reason": "remote-refused",
@@ -922,6 +922,29 @@ def apply_and_checkpoint(workspace, changes, message, validator, actor):
             raise
     finally:
         _release_lock(ws)
+
+
+def _must_stage(ws, plan):
+    """Paths whose new bytes differ from what the index holds, so `git add` has to stage them.
+
+    The index is the reference, not the working-tree snapshot: a note with local edits that is
+    written back to its committed bytes changes nothing to stage. A path spelled with the wrong
+    case has no index entry, so it always counts as needing staging.
+    """
+    indexed = {}
+    for entry in _git(ws, "ls-files", "-s", "-z").stdout.split("\0"):
+        meta, _, path = entry.partition("\t")
+        if path:
+            indexed[unicodedata.normalize("NFC", path)] = meta.split()[1]
+    must = set()
+    for rel, content, _ in plan:
+        current = indexed.get(unicodedata.normalize("NFC", rel))
+        if content is None:
+            if current is not None:
+                must.add(rel)
+        elif current != blob_sha(content):
+            must.add(rel)
+    return must
 
 
 def _checkpoint_locked(ws, rels, message, validator, must_stage=()):

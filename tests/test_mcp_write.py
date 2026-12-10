@@ -447,6 +447,19 @@ class McpWriteTests(unittest.TestCase):
         self.assertEqual(self.head(), before)
         self.assertEqual(self.status(), '')
 
+    def test_writing_head_bytes_over_a_locally_edited_note_commits_nothing(self):
+        head_bytes = (self.vault / 'Projects/a.md').read_bytes()
+        self.put('Projects/a.md', note('Alpha', 'Local edit.'))
+        head = self.head()
+        result = kt.write(self.w, [{'path': 'Projects/a.md', 'content': head_bytes.decode('utf-8'),
+                                    'base_sha': self.sha_of('Projects/a.md')}], 'Revert')
+        self.assertIs(result['committed'], False)
+        self.assertEqual(result['reason'], 'no-changes')
+        self.assertEqual((self.vault / 'Projects/a.md').read_bytes(), head_bytes)
+        self.assertEqual(self.head(), head)
+        self.assertEqual(self.status(), '')
+        self.assertEqual(self.staged(), '')
+
     def test_failed_commit_unstages_and_restores(self):
         hook = self.ws / '.ask' / 'hooks' / 'pre-commit'
         hook.write_text('#!/bin/sh\necho blocked >&2\nexit 1\n')
