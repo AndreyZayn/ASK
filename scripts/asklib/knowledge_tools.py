@@ -257,6 +257,19 @@ def _kept_note(kept: List[Dict[str, str]]) -> str:
     return " Left as they are on disk (%s): %s" % (kept[0]["reason"], ", ".join(item["path"] for item in kept))
 
 
+def _check_message(message: str) -> None:
+    """The message becomes a git argument and a commit body: only text, line breaks and tabs belong in it."""
+    try:
+        message.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ToolError("message is not valid UTF-8 text")
+    for ch in message:
+        if ch == "\0":
+            raise ToolError("message must not contain a NUL byte")
+        if ch not in "\n\t" and unicodedata.category(ch) == "Cc":
+            raise ToolError("message must not contain the control character U+%04X" % ord(ch))
+
+
 def write(w: Workspace, changes: Any, message: Any) -> Dict[str, Any]:
     if not w.can_write:
         raise ToolError("this actor has no write access")
@@ -264,6 +277,7 @@ def write(w: Workspace, changes: Any, message: Any) -> Dict[str, Any]:
         raise ToolError("changes must be a list of 1 to %d items" % MAX_CHANGES)
     if not isinstance(message, str) or not message.strip():
         raise ToolError("message must be a non-empty string")
+    _check_message(message)
     parsed = [_parse_change(w, i, change) for i, change in enumerate(changes)]
     paths = [p["path"] for p in parsed]
     if len({unicodedata.normalize("NFC", p).casefold() for p in paths}) != len(paths):

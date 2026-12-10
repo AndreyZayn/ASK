@@ -14,7 +14,7 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 import ask as askapi  # noqa: E402
 from asklib import gitops  # noqa: E402
 from asklib import knowledge_tools as kt  # noqa: E402
-from asklib.mcp_protocol import ToolError  # noqa: E402
+from asklib.mcp_protocol import McpServer, ToolError  # noqa: E402
 from legacy_fixture import legacy_result  # noqa: E402
 
 
@@ -472,6 +472,32 @@ class McpWriteTests(unittest.TestCase):
             kt.write(self.w, [{'path': 'Projects/a.md', 'delete': True, 'base_sha': '0' * 40}], 'Delete')
         self.assertTrue(caught.exception.message.startswith('conflict: '))
         self.assert_untouched(*before)
+
+    def test_message_with_control_characters_is_refused_up_front(self):
+        before = (self.head(), self.snapshot(), self.status())
+        cases = {'a\0b': 'NUL byte', 'a\x01b': 'control character U+0001', 'a\x7fb': 'control character U+007F',
+                 'a\rb': 'control character U+000D', 'a\x1bb': 'control character U+001B',
+                 'a\x85b': 'control character U+0085', 'a\ud800b': 'valid UTF-8 text'}
+        for bad, expected in cases.items():
+            with self.subTest(repr(bad)):
+                with self.assertRaises(ToolError) as caught:
+                    kt.write(self.w, self.add_solo(), bad)
+                self.assertTrue(caught.exception.message.startswith('message '), caught.exception.message)
+                self.assertIn(expected, caught.exception.message)
+                self.assert_untouched(*before)
+
+    def test_message_with_a_nul_byte_is_a_tool_error_not_an_internal_error(self):
+        server = McpServer(kt.build_tools(self.w), 'instructions')
+        reply = server.handle({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {
+            'name': 'ask_write', 'arguments': {'message': 'a\0b', 'changes': self.add_solo()}}})
+        self.assertNotIn('error', reply)
+        self.assertIs(reply['result']['isError'], True)
+        self.assertIn('NUL', reply['result']['structuredContent']['error'])
+
+    def test_multiline_message_with_tabs_is_accepted(self):
+        result = kt.write(self.w, self.add_solo(), 'Add solo\n\n\tbecause it is needed')
+        self.assertIs(result['committed'], True)
+        self.assertTrue(git(self.ws, 'log', '-1', '--format=%B').startswith('Add solo\n\n\tbecause it is needed\n'))
 
     def test_deleting_an_untracked_note_is_refused_and_the_file_kept(self):
         loose = self.put('Projects/loose.md', note('Loose', 'Never committed.'))
