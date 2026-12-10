@@ -4,7 +4,23 @@ ASK is a local-first working system: an ASK folder containing a private, Obsidia
 
 ## Start with your agent
 
-On macOS, give your local agent this prompt:
+**Claude Code.** Install the ASK plugin, then run its setup skill:
+
+```text
+/plugin marketplace add AndreyZayn/ASK
+/plugin install ask@ask
+```
+
+**Codex.** Install the same plugin from a terminal:
+
+```sh
+codex plugin marketplace add AndreyZayn/ASK
+codex plugin add ask@ask
+```
+
+The plugin's `setup` skill creates your ASK folder with the installer below (or attaches one you already have), asks before recording its location in `~/.config/ask/workspace`, and connects the agent to ASK's MCP server. Restart the agent afterward. Its `connect-agent` skill gives an agent on another machine its own token. See [plugins](docs/mcp.md#plugins).
+
+**Any other agent.** On macOS, give your local agent this prompt:
 
 > Install ASK from https://github.com/AndreyZayn/ASK for me. Read docs/start-here.md and complete its installation checklist. Create my own complete ASK folder, with Knowledge Base/, system/scripts/, and artifacts/ inside it, and set up my private GitHub backup. Use the installed scripts within that ASK folder after setup. Register this agent in the new workspace’s generated roster, document its actually observed capabilities and discovery coverage with evidence and limits, and persist the four-note bootstrap in its actual runtime, preserving existing instructions. Verify a fresh session inside the workspace and from another directory. Ask for the workspace and repository choices you need, and tell me what remains unverified. Show me which folder to open in Obsidian.
 

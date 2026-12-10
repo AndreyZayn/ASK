@@ -1,0 +1,13 @@
+{
+  "name": "ask",
+  "owner": {
+    "name": "ASK"
+  },
+  "plugins": [
+    {
+      "name": "ask",
+      "source": "./plugin",
+      "description": "Shared, validated memory for all your agents"
+    }
+  ]
+}
