@@ -38,24 +38,31 @@ def _build_server(config: Any, actor: str, can_write: bool) -> McpServer:
 
 
 @contextlib.contextmanager
-def _sigterm_as_interrupt():
-    """Turn SIGTERM into KeyboardInterrupt so an in-flight write unwinds, restores and unlocks.
+def _interrupt_once_on_signal():
+    """Turn the first SIGTERM or SIGINT into KeyboardInterrupt so an in-flight write unwinds, restores and unlocks.
 
     Python's default SIGTERM action ends the process without running any `finally` block.
+    Later signals are ignored: a second one arriving mid-restore would abandon the restore and
+    leave half-written notes behind.
     """
     if threading.current_thread() is not threading.main_thread():
         yield
         return
+    fired = []
 
     def interrupt(signum, frame):
+        if fired:
+            return
+        fired.append(signum)
         raise KeyboardInterrupt
 
-    previous = signal.signal(signal.SIGTERM, interrupt)
+    previous = {signum: signal.signal(signum, interrupt) for signum in (signal.SIGTERM, signal.SIGINT)}
     try:
         yield
     finally:
-        if previous is not None:
-            signal.signal(signal.SIGTERM, previous)
+        for signum, handler in previous.items():
+            if handler is not None:
+                signal.signal(signum, handler)
 
 
 def _decode(raw: bytes) -> Tuple[bool, Any]:
@@ -78,7 +85,7 @@ def serve_stdio(config: Any, actor: str, read_only: bool, stdin=sys.stdin, stdou
     if hasattr(stdin, "reconfigure"):
         stdin.reconfigure(encoding="utf-8", errors="replace")
     try:
-        with _sigterm_as_interrupt():
+        with _interrupt_once_on_signal():
             for line in stdin:
                 if not line.strip():
                     continue
@@ -264,7 +271,7 @@ def serve_http(config: Any, host: str, port: int, allowed_origins: List[str]) ->
         return 2
     _log("listening on http://%s:%d%s" % (host, server.server_address[1], ENDPOINT))
     try:
-        with _sigterm_as_interrupt():
+        with _interrupt_once_on_signal():
             server.serve_forever()
     except KeyboardInterrupt:
         _log("interrupted, shutting down")

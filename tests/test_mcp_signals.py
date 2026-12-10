@@ -36,6 +36,28 @@ v1._assert_valid = slow_validator
 sys.exit(mcp_server.serve_stdio(sys.argv[2], 'tester', False))
 """
 
+# Like SLOW_SERVER, but the restore itself takes a while, so a second signal can land inside it.
+SLOW_RESTORE_SERVER = """
+import sys, time
+sys.path.insert(0, sys.argv[1])
+from asklib import gitops, mcp_server, v1
+
+def slow_validator(api, cp, staged=False):
+    open(sys.argv[3], 'w').close()
+    time.sleep(60)
+
+real_restore = gitops._restore
+
+def slow_restore(*args):
+    open(sys.argv[4], 'w').close()
+    time.sleep(2)
+    return real_restore(*args)
+
+v1._assert_valid = slow_validator
+gitops._restore = slow_restore
+sys.exit(mcp_server.serve_stdio(sys.argv[2], 'tester', False))
+"""
+
 # A write that takes two seconds to validate, served over HTTP on a free port.
 SLOW_HTTP_SERVER = """
 import sys, time
@@ -118,6 +140,32 @@ class SigtermTests(unittest.TestCase):
         self.assertEqual((self.vault / 'Projects/a.md').read_bytes(), original)
         self.assertFalse((self.vault / 'Projects/n.md').exists())
 
+    def test_stdio_second_signal_during_restore_does_not_interrupt_it(self):
+        validating = self.ws.parent / 'validating'
+        restoring = self.ws.parent / 'restoring'
+        original = (self.vault / 'Projects/a.md').read_bytes()
+        proc = self.spawn(['-c', SLOW_RESTORE_SERVER, str(ROOT / 'scripts'), str(self.ws),
+                           str(validating), str(restoring)])
+        sha = gitops.blob_sha(original)
+        request = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {
+            'name': 'ask_write', 'arguments': {'message': 'm', 'changes': [
+                {'path': 'Projects/a.md', 'content': note('Alpha', 'Edited.'), 'base_sha': sha},
+                {'path': 'Projects/n.md', 'content': note('N'), 'base_sha': None}]}}}
+        proc.stdin.write(json.dumps(request) + '\n')
+        proc.stdin.flush()
+        self.wait_for(validating.exists, 'the write to reach validation')
+        proc.send_signal(signal.SIGTERM)
+        self.wait_for(restoring.exists, 'the restore to start')
+        proc.send_signal(signal.SIGTERM)
+        proc.send_signal(signal.SIGINT)
+        code, stderr = self.finish(proc)
+        self.assertEqual(code, 0, stderr)
+        self.assertNotIn('Traceback', stderr)
+        self.assertEqual((self.vault / 'Projects/a.md').read_bytes(), original)
+        self.assertFalse((self.vault / 'Projects/n.md').exists())
+        self.assertEqual(git(self.ws, 'status', '--porcelain', '-uall'), '')
+        self.assertFalse((self.ws / '.ask/gitops.lock').exists())
+
     def test_stdio_interrupt_exits_cleanly_and_restores_the_sigterm_handler(self):
         def interrupted():
             raise KeyboardInterrupt
@@ -176,6 +224,24 @@ class SigtermTests(unittest.TestCase):
         self.assertTrue((self.vault / 'Projects/n.md').exists())
         self.assertFalse((self.ws / '.ask/gitops.lock').exists())
         self.assertEqual(git(self.ws, 'status', '--porcelain', '-uall'), '')
+
+
+@unittest.skipIf(os.name == 'nt', 'POSIX signals')
+class OneShotHandlerTests(unittest.TestCase):
+    def test_only_the_first_signal_raises_and_handlers_are_restored(self):
+        before = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)}
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(signal.Signals(signum).name):
+                with mcp_server._interrupt_once_on_signal():
+                    with self.assertRaises(KeyboardInterrupt):
+                        os.kill(os.getpid(), signum)
+                    try:
+                        os.kill(os.getpid(), signal.SIGTERM)
+                        os.kill(os.getpid(), signal.SIGINT)
+                        time.sleep(0.05)
+                    except KeyboardInterrupt:
+                        self.fail('a later signal interrupted the shutdown')
+                self.assertEqual({s: signal.getsignal(s) for s in before}, before)
 
 
 if __name__ == '__main__':
