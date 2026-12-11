@@ -20,6 +20,10 @@ The server uses only the Python standard library (3.9+). It ships in the install
 
 All changes in one call are validated together, as one staged snapshot. They are either all committed or all restored byte for byte. A new note needs its `INDEX.md` update in the same call, or the validator rejects it. If another agent changed the note after you read it, the call fails with a `conflict` error that names the path and both SHAs. Read the note again and retry.
 
+## Plugins
+
+Claude Code and Codex users can install the ASK plugin instead of writing the configuration below. It starts this server over stdio with `--actor claude-code` or `--actor codex`, and finds the workspace through `ASK_WORKSPACE` or else the first line of `~/.config/ask/workspace`. Its `setup` skill creates or attaches a workspace and records that location; its `connect-agent` skill issues a token for a remote agent as described under [Remote use over HTTP](#remote-use-over-http). In Claude Code a session-start reminder points the agent at the bootstrap; Codex gets the same direction from the server's instructions and `ask_bootstrap`. See [Start with your agent](../README.md#start-with-your-agent) for the install commands.
+
 ## Local use over stdio
 
 A local agent starts the server as a child process. The process is trusted, so stdio uses no token. Give each agent its own `--actor` name (letters, digits, `_`, `.`, `-`; up to 64 characters). Add `--read-only` to hide `ask_write`. It only hides the tool for this process. It does not change `access.write`, so it neither grants nor removes write scope (see Scope under [Security model](#security-model)).

@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "ask": {
+      "command": "sh",
+      "args": [
+        "-c",
+        "W=\"$ASK_WORKSPACE\"; [ -n \"$W\" ] || W=\"$(head -n 1 \"$HOME/.config/ask/workspace\" 2>/dev/null)\"; exec python3 \"$W/system/scripts/ask.py\" mcp serve --config \"$W\" --stdio --actor claude-code"
+      ]
+    }
+  }
+}

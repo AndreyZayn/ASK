@@ -1,0 +1,18 @@
+{
+  "name": "ask",
+  "version": "0.1.0",
+  "description": "Shared, validated memory for all your agents",
+  "license": "MIT",
+  "skills": "./skills/",
+  "mcpServers": "./.codex-mcp.json",
+  "interface": {
+    "displayName": "ASK",
+    "shortDescription": "Shared, validated memory for all your agents",
+    "developerName": "ASK",
+    "category": "Productivity",
+    "capabilities": [
+      "Read",
+      "Write"
+    ]
+  }
+}
