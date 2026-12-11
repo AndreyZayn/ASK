@@ -10,6 +10,7 @@ import os
 import re
 import secrets
 import subprocess
+import sys
 import time
 import unicodedata
 from pathlib import Path
@@ -49,6 +50,7 @@ SECRET_BASENAMES = {
 SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 GIT_TIMEOUT = 30
 NETWORK_TIMEOUT = 60
+TERMINATE_WAIT = 10
 
 
 def _ws(workspace):
@@ -58,20 +60,72 @@ def _ws(workspace):
     return ws
 
 
-def _git(ws, *args, check=True):
+def _index_lock(ws):
+    """Where git keeps the index lock for this workspace, found without running git."""
+    git_dir = ws / ".git"
     try:
-        proc = subprocess.run(
-            ["git", *args], cwd=str(ws), text=True,
-            capture_output=True, env=_git_env(), stdin=subprocess.DEVNULL,
-            timeout=NETWORK_TIMEOUT if args and args[0] in ("push", "fetch") else GIT_TIMEOUT)
+        if git_dir.is_file():
+            line = git_dir.read_text(encoding="utf-8").strip()
+            if line.startswith("gitdir:"):
+                git_dir = ws / line[len("gitdir:"):].strip()
+    except OSError:
+        pass
+    return git_dir / "index.lock"
+
+
+def _stop_git(proc):
+    """Ask git to exit and wait for it.
+
+    SIGTERM lets git delete its own lock files; the SIGKILL that `subprocess.run` sends on an
+    interrupt can leave `.git/index.lock` or a half-staged change behind. Kill only if git ignores it.
+    """
+    proc.terminate()
+    try:
+        proc.communicate(timeout=TERMINATE_WAIT)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+
+
+def _lock_left_behind(lock, had_lock):
+    if had_lock or not lock.exists():
+        return ""
+    return " (git left %s behind: make sure no git process is running, then remove it)" % lock
+
+
+def _git(ws, *args, check=True, input=None):
+    """Run git in `ws`. `input` (bytes) is piped to stdin and switches stdout and stderr to bytes too."""
+    # Note names such as `a[1].md` or `*.md` are file names here, never patterns.
+    argv = ["git", "--literal-pathspecs", *args]
+    lock = _index_lock(ws)
+    had_lock = lock.exists()
+    binary = input is not None
+    try:
+        proc = subprocess.Popen(
+            argv, cwd=str(ws), text=not binary, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=_git_env(), stdin=subprocess.PIPE if binary else subprocess.DEVNULL)
     except FileNotFoundError:
         raise GitError("git is not installed")
+    try:
+        out, err = proc.communicate(
+            input=input, timeout=NETWORK_TIMEOUT if args and args[0] in ("push", "fetch") else GIT_TIMEOUT)
     except subprocess.TimeoutExpired:
-        raise GitError("git %s timed out" % args[0])
-    if check and proc.returncode != 0:
-        raise GitError("git %s failed: %s" % (
-            " ".join(args), (proc.stderr or proc.stdout).strip()))
-    return proc
+        _stop_git(proc)
+        raise GitError("git %s timed out%s" % (args[0], _lock_left_behind(lock, had_lock)))
+    except BaseException:
+        _stop_git(proc)
+        note = _lock_left_behind(lock, had_lock)
+        if note:
+            print("ask: git %s was interrupted%s" % (args[0] if args else "", note), file=sys.stderr, flush=True)
+        raise
+    result = subprocess.CompletedProcess(argv, proc.returncode, out, err)
+    if check and result.returncode != 0:
+        detail = err or out
+        if binary:
+            detail = detail.decode("utf-8", "replace")
+        raise GitError("git %s failed: %s%s" % (
+            " ".join(args), detail.strip(), _lock_left_behind(lock, had_lock)))
+    return result
 
 
 def _git_env():
@@ -814,11 +868,35 @@ def _unstage(ws, rels, has_head):
         _git(ws, "rm", "--cached", "-q", "--ignore-unmatch", "--", *rels, check=False)
 
 
-def _restore(ws, rels, snapshots, created_dirs):
-    failed = []
+CHANGED_DURING_WRITE = "changed on disk during the write"
+_UNREADABLE = object()
+
+
+def _bytes_on_disk(path):
+    """The file's bytes, None when absent, or a sentinel that equals nothing when it is not a plain file."""
+    try:
+        if path.is_symlink() or path.is_dir():
+            return _UNREADABLE
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return _UNREADABLE
+
+
+def _restore(ws, rels, snapshots, created_dirs, expected):
+    """Put each file back to its snapshot unless someone else changed it since ASK last wrote it.
+
+    A file whose bytes differ from `expected` holds an edit made outside ASK (an editor open on the
+    vault, say); restoring over it would destroy that edit, so it stays and is reported.
+    """
+    failed, skipped = [], []
     for rel in rels:
         data, mode = snapshots[rel]
         path = ws / rel
+        if _bytes_on_disk(path) != expected[rel]:
+            skipped.append({"path": rel, "reason": CHANGED_DURING_WRITE})
+            continue
         try:
             if data is None:
                 if path.exists() or path.is_symlink():
@@ -832,7 +910,7 @@ def _restore(ws, rels, snapshots, created_dirs):
             directory.rmdir()
         except OSError:
             pass
-    return failed
+    return failed, skipped
 
 
 def apply_and_checkpoint(workspace, changes, message, validator, actor):
@@ -841,6 +919,8 @@ def apply_and_checkpoint(workspace, changes, message, validator, actor):
     Each change is {"rel", "content" (bytes, or None to delete), "base_sha"}.
     Everything happens under one lock. If anything fails before the commit,
     every touched file returns to its exact prior bytes and nothing stays staged.
+    The one exception is a file someone else edited after ASK wrote it: it keeps those bytes, is
+    unstaged, and the raised error carries `not_restored` ([{"path", "reason"}]).
     """
     ws = _ensure_root(workspace)
     if not isinstance(changes, (list, tuple)) or not changes:
@@ -884,13 +964,20 @@ def apply_and_checkpoint(workspace, changes, message, validator, actor):
                 raise GitError("conflict: %s expected %s found %s"
                                % (rel, base or "absent", current or "absent"))
             snapshots[rel] = (data, path.stat().st_mode & 0o777 if data is not None else None)
+        indexed = _index_blobs(ws)
+        for rel, content, _ in plan:
+            if content is None and unicodedata.normalize("NFC", rel) not in indexed:
+                # Nothing in git would hold the note afterwards, so the delete could not be undone.
+                raise GitError("%s is not tracked by git; nothing to delete over MCP" % rel)
         head_before = _head(ws)
         created_dirs = []
+        expected = {rel: snapshots[rel][0] for rel in rels}
         try:
             for rel, content, _ in plan:
                 path = ws / rel
                 if content is None:
                     path.unlink()
+                    expected[rel] = None
                     continue
                 missing = []
                 parent = path.parent
@@ -900,6 +987,7 @@ def apply_and_checkpoint(workspace, changes, message, validator, actor):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 created_dirs.extend(missing)
                 _write_atomic(path, content, snapshots[rel][1])
+                expected[rel] = content
             return _checkpoint_locked(
                 ws, rels, message.strip() + "\n\nASK-Actor: " + actor.strip(), validator,
                 _must_stage(ws, plan))
@@ -910,15 +998,20 @@ def apply_and_checkpoint(workspace, changes, message, validator, actor):
         except BaseException as exc:
             if getattr(exc, "ask_committed", False):
                 raise
+            failed, skipped = [], []
             try:
-                failed = _restore(ws, rels, snapshots, created_dirs)
+                failed, skipped = _restore(ws, rels, snapshots, created_dirs, expected)
             finally:
                 try:
                     _unstage(ws, rels, head_before is not None)
                 except GitError:
                     pass
             if failed:
-                raise GitError("could not restore %s after: %s" % (", ".join(failed), exc))
+                error = GitError("could not restore %s after: %s" % (", ".join(failed), exc))
+                error.not_restored = skipped
+                raise error
+            if skipped:
+                exc.not_restored = skipped
             raise
     finally:
         _release_lock(ws)
@@ -940,6 +1033,16 @@ def _landed_commit(ws, tree, head_before):
         return None
 
 
+def _index_blobs(ws):
+    """Blob sha of every path in the index, keyed by NFC-normalised name."""
+    indexed = {}
+    for entry in _git(ws, "ls-files", "-s", "-z").stdout.split("\0"):
+        meta, _, path = entry.partition("\t")
+        if path:
+            indexed[unicodedata.normalize("NFC", path)] = meta.split()[1]
+    return indexed
+
+
 def _must_stage(ws, plan):
     """Paths whose new bytes differ from what the index holds, so `git add` has to stage them.
 
@@ -947,20 +1050,27 @@ def _must_stage(ws, plan):
     written back to its committed bytes changes nothing to stage. A path spelled with the wrong
     case has no index entry, so it always counts as needing staging.
     """
-    indexed = {}
-    for entry in _git(ws, "ls-files", "-s", "-z").stdout.split("\0"):
-        meta, _, path = entry.partition("\t")
-        if path:
-            indexed[unicodedata.normalize("NFC", path)] = meta.split()[1]
+    indexed = _index_blobs(ws)
     must = set()
     for rel, content, _ in plan:
         current = indexed.get(unicodedata.normalize("NFC", rel))
         if content is None:
             if current is not None:
                 must.add(rel)
-        elif current != blob_sha(content):
+        elif current is None or current != _stored_blob_sha(ws, rel, content):
             must.add(rel)
     return must
+
+
+def _stored_blob_sha(ws, rel, content):
+    """The blob sha git would store for `content` at `rel`, after line-ending and clean filters.
+
+    `git add` stores the filtered bytes, so comparing the raw bytes with the index would call an
+    unchanged note changed under core.autocrlf or a clean filter.
+    """
+    proc = _git(ws, "hash-object", "--path", rel, "--stdin", input=content, check=False)
+    sha = proc.stdout.decode("ascii", "replace").strip()
+    return sha if proc.returncode == 0 and re.fullmatch(r"[0-9a-f]{40,64}", sha) else blob_sha(content)
 
 
 def _checkpoint_locked(ws, rels, message, validator, must_stage=()):

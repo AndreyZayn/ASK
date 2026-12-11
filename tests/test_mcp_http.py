@@ -336,6 +336,25 @@ class CliTests(McpTransportCase):
         self.assertEqual(proc.stdout, '')
         self.assertIn('ask.py mcp token add', proc.stderr)
 
+    def test_out_of_range_port_gets_a_one_line_error(self):
+        for port in ('65536', '-1', '99999999', 'http', '8.5'):
+            with self.subTest(port):
+                proc = self.cli('--config', self.config, '--http', '--port', port)
+                self.assertEqual(proc.returncode, 2)
+                self.assertEqual(proc.stdout, '')
+                errors = [line for line in proc.stderr.splitlines() if 'error:' in line]
+                self.assertEqual(len(errors), 1, proc.stderr)
+                self.assertIn('--port', errors[0])
+                self.assertIn('port must be', errors[0])
+                self.assertIn('0 and 65535', errors[0])
+                self.assertLess(len(proc.stderr), 600, proc.stderr)
+
+    def test_edge_ports_are_accepted_by_the_parser(self):
+        for port in ('0', '1', '65535'):
+            with self.subTest(port):
+                proc = self.cli('--config', self.config, '--http', '--host', '0.0.0.0', '--port', port)
+                self.assertNotIn('port must be', proc.stderr)
+
     def test_token_group_still_dispatches(self):
         proc = subprocess.run([sys.executable, str(CLI), 'mcp', 'token', 'list', '--config', str(self.config)],
                               capture_output=True, text=True, timeout=60)

@@ -1,9 +1,13 @@
+import contextlib
+import io
 import json
 import os
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -488,12 +492,154 @@ class GitopsTests(unittest.TestCase):
     def test_git_and_gh_subprocesses_never_read_the_callers_stdin(self):
         # The stdio MCP server's stdin carries JSON-RPC; a child that inherits it would swallow requests.
         done = subprocess.CompletedProcess([], 0, "", "")
-        calls = (lambda: gitops._git(self.ws, "status"), lambda: gitops._gh("--version"),
-                 lambda: validation._git_run(["status"], self.ws), lambda: v1._git(self.ws, "status"))
-        for call in calls:
-            with mock.patch("subprocess.run", return_value=done) as run:
+        running = mock.MagicMock(returncode=0)
+        running.communicate.return_value = ("", "")
+        calls = (("subprocess.Popen", running, lambda: gitops._git(self.ws, "status")),
+                 ("subprocess.run", done, lambda: gitops._gh("--version")),
+                 ("subprocess.run", done, lambda: validation._git_run(["status"], self.ws)),
+                 ("subprocess.run", done, lambda: v1._git(self.ws, "status")))
+        for target, result, call in calls:
+            with mock.patch(target, return_value=result) as spawn:
                 call()
-            self.assertIs(run.call_args.kwargs.get("stdin"), subprocess.DEVNULL)
+            self.assertIs(spawn.call_args.kwargs.get("stdin"), subprocess.DEVNULL)
+
+    def fake_git(self, mode):
+        """Put a stand-in `git` first on PATH; `mode` picks what it does."""
+        bindir = self.base / "fakegit"
+        bindir.mkdir(exist_ok=True)
+        script = bindir / "git"
+        script.write_text(
+            "#!/bin/sh\n"
+            "case \"$FAKE_GIT_MODE\" in\n"
+            "  hang)\n"
+            "    trap 'echo terminated > \"$FAKE_GIT_MARK\"; kill $napper; exit 143' TERM\n"
+            "    sleep 30 & napper=$!\n"
+            "    wait $napper ;;\n"
+            "  hang-leaving-lock)\n"
+            "    trap ': > \"$FAKE_GIT_LOCK\"; kill $napper; exit 143' TERM\n"
+            "    sleep 30 & napper=$!\n"
+            "    wait $napper ;;\n"
+            "  fail-leaving-lock)\n"
+            "    : > \"$FAKE_GIT_LOCK\"; echo 'fatal: boom' >&2; exit 128 ;;\n"
+            "  fail)\n"
+            "    echo 'fatal: boom' >&2; exit 128 ;;\n"
+            "esac\n")
+        script.chmod(0o755)
+        env = {"PATH": str(bindir) + os.pathsep + os.environ["PATH"], "FAKE_GIT_MODE": mode,
+               "FAKE_GIT_MARK": str(self.base / "git-signal"), "FAKE_GIT_LOCK": str(self.ws / ".git" / "index.lock")}
+        return mock.patch.dict(os.environ, env)
+
+    @unittest.skipIf(os.name == "nt", "POSIX signals and shell")
+    def test_interrupted_git_gets_sigterm_and_is_waited_for(self):
+        gitops.initialize(self.ws)
+
+        def interrupt(signum, frame):
+            raise KeyboardInterrupt
+
+        previous = signal.signal(signal.SIGALRM, interrupt)
+        self.addCleanup(signal.signal, signal.SIGALRM, previous)
+        with self.fake_git("hang"):
+            signal.setitimer(signal.ITIMER_REAL, 0.5)
+            started = time.time()
+            with self.assertRaises(KeyboardInterrupt):
+                gitops._git(self.ws, "add", "-A")
+            signal.setitimer(signal.ITIMER_REAL, 0)
+        self.assertLess(time.time() - started, 8)
+        self.assertEqual((self.base / "git-signal").read_text(), "terminated\n")
+
+    @unittest.skipIf(os.name == "nt", "POSIX signals and shell")
+    def test_interrupted_git_that_leaves_the_index_lock_says_so(self):
+        gitops.initialize(self.ws)
+
+        def interrupt(signum, frame):
+            raise KeyboardInterrupt
+
+        previous = signal.signal(signal.SIGALRM, interrupt)
+        self.addCleanup(signal.signal, signal.SIGALRM, previous)
+        log = io.StringIO()
+        with self.fake_git("hang-leaving-lock"), contextlib.redirect_stderr(log):
+            signal.setitimer(signal.ITIMER_REAL, 0.5)
+            with self.assertRaises(KeyboardInterrupt):
+                gitops._git(self.ws, "commit", "-m", "x")
+            signal.setitimer(signal.ITIMER_REAL, 0)
+        self.assertIn("index.lock", log.getvalue())
+
+    @unittest.skipIf(os.name == "nt", "shell")
+    def test_failed_git_names_an_index_lock_it_left_behind(self):
+        gitops.initialize(self.ws)
+        lock = self.ws / ".git" / "index.lock"
+        with self.fake_git("fail-leaving-lock"):
+            with self.assertRaises(gitops.GitError) as caught:
+                gitops._git(self.ws, "add", "-A")
+        self.assertIn("fatal: boom", str(caught.exception))
+        self.assertIn(str(lock), str(caught.exception))
+        # A lock that was already there is git's own complaint to make, not a new finding.
+        with self.fake_git("fail"):
+            with self.assertRaises(gitops.GitError) as caught:
+                gitops._git(self.ws, "add", "-A")
+        self.assertIn("fatal: boom", str(caught.exception))
+        self.assertNotIn("behind", str(caught.exception))
+        lock.unlink()
+        with self.fake_git("fail"):
+            with self.assertRaises(gitops.GitError) as caught:
+                gitops._git(self.ws, "add", "-A")
+        self.assertNotIn("index.lock", str(caught.exception))
+
+    @unittest.skipIf(os.name == "nt", "shell")
+    def test_timed_out_git_is_terminated_not_killed(self):
+        gitops.initialize(self.ws)
+        with self.fake_git("hang"), mock.patch.object(gitops, "GIT_TIMEOUT", 0.5):
+            with self.assertRaises(gitops.GitError) as caught:
+                gitops._git(self.ws, "status")
+        self.assertIn("timed out", str(caught.exception))
+        self.assertEqual((self.base / "git-signal").read_text(), "terminated\n")
+
+    def test_glob_like_note_names_are_literal_pathspecs(self):
+        gitops.initialize(self.ws)
+        set_identity(self.ws)
+        vault = self.ws / "Knowledge Base"
+        (vault / "a1.md").write_text("one\n")
+        (vault / "b.md").write_text("bee\n")
+        git("add", "-A", cwd=self.ws).check_returncode()
+        git("commit", "-q", "-m", "seed", cwd=self.ws).check_returncode()
+        names = ("a[1].md", "*.md", "?.md")
+        for name in names:
+            with self.subTest(name):
+                (vault / "a1.md").write_text("owner edit for %s\n" % name)
+                (vault / "b.md").write_text("owner edit for %s\n" % name)
+                rel = "Knowledge Base/" + name
+                for content, base in ((b"new\n", None), (b"changed\n", gitops.blob_sha(b"new\n"))):
+                    result = gitops.apply_and_checkpoint(
+                        self.ws, [{"rel": rel, "content": content, "base_sha": base}], "write " + name,
+                        lambda: None, "tester")
+                    self.assertTrue(result["committed"])
+                    self.assertEqual(git("show", "--name-only", "--format=", "HEAD", cwd=self.ws).stdout.split("\n")[0], rel)
+                self.assertEqual(git("diff", "--name-only", cwd=self.ws).stdout.split("\n")[:-1],
+                                 ["Knowledge Base/a1.md", "Knowledge Base/b.md"])
+                self.assertEqual(git("diff", "--cached", "--name-only", cwd=self.ws).stdout, "")
+                deleted = gitops.apply_and_checkpoint(
+                    self.ws, [{"rel": rel, "content": None, "base_sha": gitops.blob_sha(b"changed\n")}],
+                    "drop " + name, lambda: None, "tester")
+                self.assertTrue(deleted["committed"])
+                self.assertEqual(git("show", "--name-only", "--format=", "HEAD", cwd=self.ws).stdout.split("\n")[0], rel)
+                self.assertEqual(git("diff", "--name-only", cwd=self.ws).stdout.split("\n")[:-1],
+                                 ["Knowledge Base/a1.md", "Knowledge Base/b.md"])
+                git("checkout", "--", "Knowledge Base/a1.md", "Knowledge Base/b.md", cwd=self.ws).check_returncode()
+
+    def test_checkpoint_of_a_glob_like_name_does_not_stage_its_matches(self):
+        gitops.initialize(self.ws)
+        set_identity(self.ws)
+        vault = self.ws / "Knowledge Base"
+        (vault / "a1.md").write_text("one\n")
+        git("add", "-A", cwd=self.ws).check_returncode()
+        git("commit", "-q", "-m", "seed", cwd=self.ws).check_returncode()
+        (vault / "a1.md").write_text("owner edit\n")
+        (vault / "a[1].md").write_text("literal\n")
+        result = gitops.checkpoint(self.ws, ["Knowledge Base/a[1].md"], "literal", lambda: None)
+        self.assertTrue(result["committed"])
+        self.assertEqual(git("show", "--name-only", "--format=", "HEAD", cwd=self.ws).stdout.split("\n")[0],
+                         "Knowledge Base/a[1].md")
+        self.assertEqual(git("diff", "--name-only", cwd=self.ws).stdout, "Knowledge Base/a1.md\n")
 
     def test_runtime_symlink_is_never_written(self):
         gitops.initialize(self.ws)

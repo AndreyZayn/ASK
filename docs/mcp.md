@@ -18,7 +18,7 @@ The server uses only the Python standard library (3.9+). It ships in the install
 - Create or update: `{"path": "Projects/example.md", "content": "...", "base_sha": null}`. Use `base_sha: null` only when the note must not exist yet. To update, pass the `sha` you got from `ask_read`.
 - Delete: `{"path": "Projects/old.md", "delete": true, "base_sha": "<sha from ask_read>"}`. A delete always needs `base_sha`.
 
-All changes in one call are validated together, as one staged snapshot. They are either all committed or all restored byte for byte. A new note needs its `INDEX.md` update in the same call, or the validator rejects it. If another agent changed the note after you read it, the call fails with a `conflict` error that names the path and both SHAs. Read the note again and retry.
+All changes in one call are validated together, as one staged snapshot. They are either all committed or all restored byte for byte (a note you edited yourself meanwhile is never overwritten; see [Security model](#security-model)). A new note needs its `INDEX.md` update in the same call, or the validator rejects it. If another agent changed the note after you read it, the call fails with a `conflict` error that names the path and both SHAs. Read the note again and retry. A delete of a note Git does not track is refused, since Git history could not bring it back. The `message` may hold text, newlines and tabs, but no other control characters.
 
 ## Plugins
 
@@ -75,13 +75,15 @@ The command prints the token once. Copy it into the agent's secret store now: on
 python3 ~/ASK/system/scripts/ask.py mcp serve --config ~/ASK --http
 ```
 
-The default is `127.0.0.1:8765`, endpoint `POST /mcp`. Use `--host` and `--port` to change it, and repeat `--allow-origin URL` to accept an `Origin` value. The server sends no CORS headers and answers `OPTIONS` with 405, so `--allow-origin` does not let a browser page call it; it only helps non-browser clients that send an `Origin` header. The server refuses to start on a non-loopback address while no token exists. On `SIGTERM` (for example `systemctl stop`) it stops accepting requests, lets requests already running finish (it waits at most 120 seconds), and exits 0. On stdio, `SIGTERM` during a write restores the files and releases the lock.
+The default is `127.0.0.1:8765`, endpoint `POST /mcp`. Use `--host` and `--port` to change it, and repeat `--allow-origin URL` to accept an `Origin` value. The server sends no CORS headers and answers `OPTIONS` with 405, so `--allow-origin` does not let a browser page call it; it only helps non-browser clients that send an `Origin` header. `--port` takes 0 to 65535 (0 picks a free port). The server refuses to start on a non-loopback address only while no token exists. Once a token exists, `--host 0.0.0.0` starts and serves plain HTTP with only a warning in the log, so put TLS in front of it (see [Expose it beyond localhost with TLS](#expose-it-beyond-localhost-with-tls)). On `SIGTERM` (for example `systemctl stop`) it stops accepting requests, lets requests already running finish (it waits at most 120 seconds), and exits 0. On stdio, `SIGTERM` or `SIGINT` during a write restores the files and releases the lock, unless the commit already landed, in which case the commit stays. Once shutdown has begun, further signals are ignored so they cannot cut the restore short.
 
 ### 3. Connect a client
 
 ```sh
 claude mcp add --transport http ask https://your-host.example/mcp --header "Authorization: Bearer ask_..."
 ```
+
+A token on the command line, as in `--header "Authorization: Bearer ask_..."` above, appears in your shell history and in the process list (`ps`) for other users on that machine. Prefer the client's own secret store or a config file with restricted permissions, and revoke the token if it was exposed.
 
 Any client that supports streamable HTTP can send the same URL and `Authorization: Bearer` header. The server answers each POST with a JSON reply. It keeps no session state and does not stream.
 
@@ -129,7 +131,7 @@ The service user needs read and write access to the ASK folder, Git, and the cre
 
 ### Expose it beyond localhost with TLS
 
-The server speaks plain HTTP, and the bearer token travels in every request. Never publish the port directly. Keep the server on `127.0.0.1` and put TLS in front of it.
+The server speaks plain HTTP, and the bearer token travels in every request. Never publish the port directly. Keep the server on `127.0.0.1` and put TLS in front of it. The server does not stop you from doing otherwise: the refusal to bind a public address applies only while no tokens exist. With a token, `--host 0.0.0.0` (or any non-loopback address) starts plain HTTP and only logs a warning.
 
 - **Tailscale Serve** gives devices on your tailnet an HTTPS URL, with no public exposure: `tailscale serve --bg 8765`. Clients then use `https://your-machine.your-tailnet.ts.net/mcp`. Check your Tailscale version's `tailscale serve` help if the flags differ.
 - **A reverse proxy** such as Caddy or nginx can terminate TLS for a public hostname and forward `/mcp` to `127.0.0.1:8765`. Forward the `Authorization` header unchanged.
@@ -141,7 +143,7 @@ The server speaks plain HTTP, and the bearer token travels in every request. Nev
 - **Limits.** Only `POST /mcp` is served. Request bodies over 1 MiB get 413.
 - **Scope.** Reads cover `.md` notes inside the workspace's `access.read` paths. Writes cover `.md` notes inside `access.write`. A workspace set up with `setup --read-only`, a restored clone (setup defaults it to read-only), or one created with `init` has an empty `access.write`. An actor or token that can write still gets the `ask_write` tool there, but every change fails with `path is outside the writable area`. A normal `setup` (without `--read-only`) allows writes in `Projects`, `People`, `Personal`, `Tasks`, `Memory`, `date.md`, `goals.md`, `INDEX.md` and `Agents/capabilities`. A standard workspace has no `ask.json`: it derives `access.write` from the `ask.readOnly` setting in the workspace's local Git config (`true` gives an empty list). An older installation that has an `ask.json` keeps `access.write` there. Changing either needs owner direction, as [architecture.md](architecture.md) describes. Unlike an agent that reads files directly, an MCP client cannot go beyond these declarations. Hidden files, symlinked path components and anything outside the vault are refused before any file is touched.
 - **Protected paths.** Policy notes are never writable over MCP: `agents.md`, `knowledge-map.md`, the schema, tag, taxonomy, ontology and continuity notes at the vault root, `Agents/roster.md`, `Agents/ontology.md`, everything under `Agents/rules/`, and the workspace files. The match ignores case. Change these yourself.
-- **Validator gate.** Every write is checked as a staged snapshot with the same validator as the Git pre-commit hook. If it reports any error, every touched file is restored to its exact previous bytes, new files are removed, deleted files come back, and the agent receives the findings.
+- **Validator gate.** Every write is checked as a staged snapshot with the same validator as the Git pre-commit hook. If it reports any error, every touched file is restored to its exact previous bytes, new files are removed, deleted files come back, and the agent receives the findings. The one exception is a note you edited on disk (in Obsidian, say) while the write was running. ASK compares each file with the bytes it wrote before restoring it. A file that differs keeps your edit, is unstaged, and is listed in `details.not_restored` of the error as `{"path": "Projects/a.md", "reason": "changed on disk during the write"}`; the error message names it too. Check those files with `git diff`. A stdio server stopped by a signal lists them in its log.
 - **Audit trail.** Each commit message ends with `ASK-Actor: <actor>`. `git log` shows which agent changed what, and Git history keeps deleted notes recoverable.
 - **Backup.** After a commit the server pushes to the bound private repository. If the push fails (offline, rejected), the local commit stays, the write counts as successful, and the result reports `backup_pending: true`. Run `ask.py sync` later.
 

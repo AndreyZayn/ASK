@@ -233,6 +233,16 @@ def _check_write_scope(api, cp, ctx, paths, approved):
             raise api.AskError('file is outside configured access.write: %s' % raw)
 
 
+def _port(text):
+    try:
+        port = int(text)
+    except ValueError:
+        port = -1
+    if not 0 <= port <= 65535:
+        raise argparse.ArgumentTypeError('port must be a whole number between 0 and 65535')
+    return port
+
+
 def dispatch(api, argv):
     parser = argparse.ArgumentParser(prog='ask.py')
     subs = parser.add_subparsers(dest='command', required=True)
@@ -277,7 +287,7 @@ def dispatch(api, argv):
     serve.add_argument('--actor',help='stdio only: the actor recorded on commits')
     serve.add_argument('--read-only',action='store_true',help='stdio only: do not offer ask_write')
     serve.add_argument('--host',help='http only (default 127.0.0.1)')
-    serve.add_argument('--port',type=int,choices=range(65536),metavar='PORT',help='http only (default 8765)')
+    serve.add_argument('--port',type=_port,metavar='PORT',help='http only (default 8765; 0 picks a free port)')
     serve.add_argument('--allow-origin',action='append',default=[],metavar='URL',help='http only: browser Origin to accept; repeatable')
     args=parser.parse_args(argv)
     if args.command=='mcp' and args.group=='serve':

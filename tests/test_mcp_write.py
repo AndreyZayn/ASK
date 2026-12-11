@@ -14,7 +14,7 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 import ask as askapi  # noqa: E402
 from asklib import gitops  # noqa: E402
 from asklib import knowledge_tools as kt  # noqa: E402
-from asklib.mcp_protocol import ToolError  # noqa: E402
+from asklib.mcp_protocol import McpServer, ToolError  # noqa: E402
 from legacy_fixture import legacy_result  # noqa: E402
 
 
@@ -473,6 +473,43 @@ class McpWriteTests(unittest.TestCase):
         self.assertTrue(caught.exception.message.startswith('conflict: '))
         self.assert_untouched(*before)
 
+    def test_message_with_control_characters_is_refused_up_front(self):
+        before = (self.head(), self.snapshot(), self.status())
+        cases = {'a\0b': 'NUL byte', 'a\x01b': 'control character U+0001', 'a\x7fb': 'control character U+007F',
+                 'a\rb': 'control character U+000D', 'a\x1bb': 'control character U+001B',
+                 'a\x85b': 'control character U+0085', 'a\ud800b': 'valid UTF-8 text'}
+        for bad, expected in cases.items():
+            with self.subTest(repr(bad)):
+                with self.assertRaises(ToolError) as caught:
+                    kt.write(self.w, self.add_solo(), bad)
+                self.assertTrue(caught.exception.message.startswith('message '), caught.exception.message)
+                self.assertIn(expected, caught.exception.message)
+                self.assert_untouched(*before)
+
+    def test_message_with_a_nul_byte_is_a_tool_error_not_an_internal_error(self):
+        server = McpServer(kt.build_tools(self.w), 'instructions')
+        reply = server.handle({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {
+            'name': 'ask_write', 'arguments': {'message': 'a\0b', 'changes': self.add_solo()}}})
+        self.assertNotIn('error', reply)
+        self.assertIs(reply['result']['isError'], True)
+        self.assertIn('NUL', reply['result']['structuredContent']['error'])
+
+    def test_multiline_message_with_tabs_is_accepted(self):
+        result = kt.write(self.w, self.add_solo(), 'Add solo\n\n\tbecause it is needed')
+        self.assertIs(result['committed'], True)
+        self.assertTrue(git(self.ws, 'log', '-1', '--format=%B').startswith('Add solo\n\n\tbecause it is needed\n'))
+
+    def test_deleting_an_untracked_note_is_refused_and_the_file_kept(self):
+        loose = self.put('Projects/loose.md', note('Loose', 'Never committed.'))
+        content = loose.read_bytes()
+        before = (self.head(), self.snapshot(), self.status())
+        with self.assertRaises(ToolError) as caught:
+            kt.write(self.w, [{'path': 'Projects/loose.md', 'delete': True, 'base_sha': kt.content_sha(content)}], 'Drop')
+        self.assertEqual(caught.exception.message,
+                         'Projects/loose.md is not tracked by git; nothing to delete over MCP')
+        self.assertEqual(loose.read_bytes(), content)
+        self.assert_untouched(*before)
+
     def test_delete_missing_note_conflicts(self):
         with self.assertRaises(ToolError) as caught:
             kt.write(self.w, [{'path': 'Projects/none.md', 'delete': True, 'base_sha': '0' * 40}], 'Delete')
@@ -501,6 +538,45 @@ class McpWriteTests(unittest.TestCase):
         self.assertIs(result['committed'], False)
         self.assertEqual(self.head(), before)
         self.assertEqual(self.status(), '')
+
+    def test_autocrlf_rewrite_of_identical_content_commits_nothing(self):
+        git(self.ws, 'config', 'core.autocrlf', 'true')
+        crlf = note('Alpha', 'Alpha body.\nSecond line.').replace('\n', '\r\n')
+        (self.vault / 'Projects/a.md').write_bytes(crlf.encode('utf-8'))
+        git(self.ws, 'add', '-A')
+        git(self.ws, '-c', 'core.hooksPath=/dev/null', 'commit', '-q', '-m', 'CRLF note')
+        self.assertEqual(self.status(), '')
+        head = self.head()
+        result = kt.write(self.w, [{'path': 'Projects/a.md', 'content': crlf, 'base_sha': self.sha_of('Projects/a.md')}], 'Same')
+        self.assertIs(result['committed'], False)
+        self.assertEqual(result['reason'], 'no-changes')
+        self.assertEqual(self.head(), head)
+        self.assertEqual((self.status(), self.staged()), ('', ''))
+
+    def test_autocrlf_still_commits_a_real_change(self):
+        git(self.ws, 'config', 'core.autocrlf', 'true')
+        crlf = note('Alpha', 'Alpha with CRLF.').replace('\n', '\r\n')
+        (self.vault / 'Projects/a.md').write_bytes(crlf.encode('utf-8'))
+        git(self.ws, 'add', '-A')
+        git(self.ws, '-c', 'core.hooksPath=/dev/null', 'commit', '-q', '-m', 'CRLF note')
+        edited = note('Alpha', 'Edited.').replace('\n', '\r\n')
+        result = kt.write(self.w, [{'path': 'Projects/a.md', 'content': edited, 'base_sha': self.sha_of('Projects/a.md')}], 'Edit')
+        self.assertIs(result['committed'], True)
+        self.assertEqual(self.status(), '')
+
+    @unittest.skipIf(os.name == 'nt', 'needs a POSIX shell filter')
+    def test_clean_filter_that_normalises_content_makes_a_rewrite_a_no_op(self):
+        git(self.ws, 'config', 'filter.trim.clean', "sed 's/[ ]*$//'")
+        (self.ws / '.gitattributes').write_text('*.md filter=trim\n')
+        git(self.ws, 'add', '-A')
+        git(self.ws, '-c', 'core.hooksPath=/dev/null', 'commit', '-q', '-m', 'Filter')
+        head = self.head()
+        padded = note('Alpha', 'Alpha body.   ')
+        result = kt.write(self.w, [{'path': 'Projects/a.md', 'content': padded, 'base_sha': self.sha_of('Projects/a.md')}], 'Pad')
+        self.assertIs(result['committed'], False)
+        self.assertEqual(result['reason'], 'no-changes')
+        self.assertEqual(self.head(), head)
+        self.assertEqual(self.staged(), '')
 
     def test_writing_head_bytes_over_a_locally_edited_note_commits_nothing(self):
         head_bytes = (self.vault / 'Projects/a.md').read_bytes()
@@ -555,6 +631,88 @@ class McpWriteTests(unittest.TestCase):
         self.assertIn('boom', caught.exception.message)
         self.assertEqual((self.vault / 'Projects/a.md').read_bytes(), original)
         self.assertEqual(self.staged(), '')
+
+    def test_restore_keeps_a_note_the_owner_edited_during_the_write(self):
+        original = (self.vault / 'Projects/a.md').read_bytes()
+        human = note('Alpha', 'Typed in Obsidian meanwhile.').encode('utf-8')
+        head = self.head()
+
+        def validator_while_owner_edits(api, cp, staged=True):
+            (self.vault / 'Projects/a.md').write_bytes(human)
+            raise askapi.AskError('boom')
+
+        with mock.patch.object(kt.v1, '_assert_valid', validator_while_owner_edits):
+            with self.assertRaises(ToolError) as caught:
+                kt.write(self.w, [
+                    {'path': 'Projects/a.md', 'content': note('Alpha', 'Edited.'), 'base_sha': kt.content_sha(original)},
+                    {'path': 'Projects/new.md', 'content': note('New'), 'base_sha': None},
+                ], 'Edit')
+        self.assertEqual((self.vault / 'Projects/a.md').read_bytes(), human)
+        self.assertFalse((self.vault / 'Projects/new.md').exists())
+        self.assertEqual(caught.exception.details['not_restored'],
+                         [{'path': 'Projects/a.md', 'reason': 'changed on disk during the write'}])
+        self.assertEqual(caught.exception.details['findings'], 'boom')
+        self.assertIn('Projects/a.md', caught.exception.message)
+        self.assertNotIn('nothing was written', caught.exception.message)
+        self.assertEqual(self.staged(), '')
+        self.assertEqual(self.head(), head)
+        self.assertEqual(git(self.ws, 'diff', '--name-only').strip(), 'Knowledge Base/Projects/a.md')
+
+    def test_restore_keeps_a_note_the_owner_recreated_after_a_delete(self):
+        original = (self.vault / 'Projects/a.md').read_bytes()
+        human = note('Alpha', 'Back from the owner.').encode('utf-8')
+
+        def validator_while_owner_edits(api, cp, staged=True):
+            (self.vault / 'Projects/a.md').write_bytes(human)
+            raise askapi.AskError('boom')
+
+        with mock.patch.object(kt.v1, '_assert_valid', validator_while_owner_edits):
+            with self.assertRaises(ToolError) as caught:
+                kt.write(self.w, [{'path': 'Projects/a.md', 'delete': True, 'base_sha': kt.content_sha(original)}], 'Drop')
+        self.assertEqual((self.vault / 'Projects/a.md').read_bytes(), human)
+        self.assertEqual([item['path'] for item in caught.exception.details['not_restored']], ['Projects/a.md'])
+        self.assertEqual(self.staged(), '')
+
+    def test_restore_keeps_an_owner_edit_after_an_interrupt_and_names_it(self):
+        original = (self.vault / 'Projects/a.md').read_bytes()
+        human = b'owner text\n'
+
+        def interrupted_while_owner_edits(ws, *args, **kwargs):
+            raise_after = args and args[0] == 'diff'
+            if raise_after:
+                (self.vault / 'Projects/a.md').write_bytes(human)
+                raise KeyboardInterrupt
+            return real_git(ws, *args, **kwargs)
+
+        real_git = gitops._git
+        with mock.patch.object(gitops, '_git', interrupted_while_owner_edits):
+            with self.assertRaises(KeyboardInterrupt) as caught:
+                gitops.apply_and_checkpoint(
+                    self.ws, [{'rel': 'Knowledge Base/Projects/a.md', 'content': b'ASK text\n',
+                               'base_sha': kt.content_sha(original)}], 'Edit', lambda: None, 'tester')
+        self.assertEqual((self.vault / 'Projects/a.md').read_bytes(), human)
+        self.assertEqual(caught.exception.not_restored,
+                         [{'path': 'Knowledge Base/Projects/a.md', 'reason': 'changed on disk during the write'}])
+        self.assertEqual(self.staged(), '')
+        self.assertFalse((self.ws / '.ask' / 'gitops.lock').exists())
+
+    def test_untouched_files_are_still_restored_beside_an_owner_edit(self):
+        original = (self.vault / 'Projects/a.md').read_bytes()
+        index = (self.vault / 'Projects/INDEX.md').read_bytes()
+        human = note('Index', 'owner').encode('utf-8')
+
+        def validator_while_owner_edits(api, cp, staged=True):
+            (self.vault / 'Projects/INDEX.md').write_bytes(human)
+            raise askapi.AskError('boom')
+
+        with mock.patch.object(kt.v1, '_assert_valid', validator_while_owner_edits):
+            with self.assertRaises(ToolError):
+                kt.write(self.w, [
+                    {'path': 'Projects/a.md', 'content': note('Alpha', 'Edited.'), 'base_sha': kt.content_sha(original)},
+                    {'path': 'Projects/INDEX.md', 'content': index_text(), 'base_sha': kt.content_sha(index)},
+                ], 'Edit')
+        self.assertEqual((self.vault / 'Projects/a.md').read_bytes(), original)
+        self.assertEqual((self.vault / 'Projects/INDEX.md').read_bytes(), human)
 
     def test_interrupt_after_the_commit_keeps_the_committed_files(self):
         with mock.patch.object(gitops, '_push', side_effect=KeyboardInterrupt):
